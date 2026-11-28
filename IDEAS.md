@@ -99,8 +99,13 @@ Append here instead of expanding DESIGN.md.
   Fixed going forward: `from_dict` now keeps unknown keys aside and
   `to_dict` writes them back, so later versions load state from newer
   versions and forks without losing their fields. Nothing can repair the
-  versions already released. Unknown top-level keys and unknown slot
-  `state` values are still not handled.
+  versions already released. Still not handled: unknown top-level keys
+  are dropped and a newer `version` is written back as 1; and an unknown
+  slot `state` counts as waiting, so `fill` may build one slot too few and
+  `trim` may count one more surplus (`remove` refuses such a slot without
+  `--force`). Kept fields are never updated by an older version, so any
+  field a newer version adds must be safe to read stale. Found by the
+  review of #32 (2026-11).
 - **One slot's failed warm stops `refresh` for the slots after it (known
   gap).** A `WarmError` in one slot ends the refresh loop; the later slots
   are not moved to base, and the failing slot, now stale, is retried first

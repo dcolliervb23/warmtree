@@ -144,7 +144,7 @@ ones that hold no work of their own.
 | `warmtree size [N]` | Show the configured size and a count of slots by state. With `N`, write the new size to `.warmtree.toml` and grow or shrink the pool to match. Growing warms the new slots before returning. Shrinking removes only waiting (ready or stale) slots, and keeps any holding someone's work, as `refresh` does. |
 | `warmtree which` | Name the slot the current directory is inside, as `slot-N <state> <branch>`. Exit 1 if not in a slot. |
 | `warmtree path <branch>` | Print the absolute path of the taken slot holding `<branch>`. Made for agents, whose harnesses reset the working directory between commands: `git -C "$(warmtree path <branch>)" status` works no matter how often that happens. Exit 1 if the branch is not in a taken slot. |
-| `warmtree remove [SLOT...] [--all] [--force]` | Delete slots, their worktree registrations, and their installed dependencies. Taken slots, waiting slots holding someone's work (a branch checked out by hand, a paused rebase or bisect, commits on the detached HEAD), and adopted slots whose folder still lives outside the pool directory need `--force`; their work is lost. |
+| `warmtree remove [SLOT...] [--all] [--force]` | Delete slots, their worktree registrations, and their installed dependencies. Taken slots, waiting slots holding someone's work (a branch checked out by hand, a paused rebase or bisect, commits on the detached HEAD), adopted slots whose folder still lives outside the pool directory, and slots in a state written by a newer warmtree or a fork need `--force`; their work is lost. |
 | `warmtree status [--json] [--du]` | Table of slots: name, state, branch, age, last warm, path. `--json` for scripts and agents. `--du` adds a SIZE column and a total, measuring what the pool costs on disk; with `--json` it adds a `du_bytes` field per slot. |
 | `warmtree doctor [--fix]` | Report drift between `state.json`, git, and the filesystem: deleted directories, lost registrations, stuck warming states, waiting (ready or stale) slots hijacked by a stray checkout, untracked directories in the pool. `--fix` applies the safe repairs. Exits 1 while any finding is left unfixed. |
 
@@ -319,9 +319,10 @@ costs the install and every `warmtree take` costs a fraction of a second.
 - **State is one JSON file with a file lock.** `state.json` lives in the pool
   directory and is rewritten atomically. `take` holds an OS file lock while it
   picks a slot, so two agents calling `take` at the same moment get two
-  different slots. Slot fields written by a newer version or a fork are
-  kept as read, so an older version still loads the file and never drops
-  them.
+  different slots. From the release after 0.9.0, slot fields written by a
+  newer version or a fork are kept as read, so the file still loads and
+  saving never drops them. 0.9.0 and earlier fail on such fields; upgrade
+  every install that shares a pool.
 - **Standard library only.** warmtree has to run before your project's own
   dependencies exist. That is the whole point.
 
