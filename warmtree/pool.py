@@ -161,7 +161,10 @@ class Slot:
     parked: str | None = None
     # Fields this version does not know, written by a newer version or a
     # fork. Kept as read and written back unchanged, so loading never
-    # fails on them and saving never drops them.
+    # fails on them and saving never drops them. This version never
+    # updates them, so whoever adds a field must treat it as possibly
+    # stale: an older version may have taken, released, or refreshed the
+    # slot since it was written.
     extra: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
@@ -171,8 +174,15 @@ class Slot:
     def to_dict(self) -> dict:
         data = asdict(self)
         extra = data.pop("extra")
-        # Known fields are written last, so they always win.
-        return {**extra, **data}
+        # Known fields come first and always win over an extra of the
+        # same name.
+        return {**data, **{k: v for k, v in extra.items() if k not in data}}
+
+    def known_dict(self) -> dict:
+        """Only the fields this version defines, without any extras."""
+        data = asdict(self)
+        del data["extra"]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Slot":
@@ -981,6 +991,17 @@ class Pool:
             if taken and not force:
                 raise PoolError(
                     f"{', '.join(taken)} taken; release first or use --force"
+                )
+            # A state written by a newer version or a fork may mean the slot
+            # holds work; this version cannot tell, so it keeps the slot.
+            unknown = [slot for slot in targets if slot.state not in STATES]
+            if unknown and not force:
+                described = ", ".join(
+                    f"{slot.name} is in state {slot.state!r}" for slot in unknown
+                )
+                raise PoolError(
+                    f"{described}, which this version of warmtree does not "
+                    "know; use the version that wrote it, or use --force"
                 )
             away = [slot.name for slot in targets if not self._at_home(slot)]
             if away and not force:
