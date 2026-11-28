@@ -96,8 +96,11 @@ Append here instead of expanding DESIGN.md.
   version writes a field it lacks (`parked`), v0.9.0 fails with TypeError on
   every command that reads state. This bites anyone running two installed
   versions against one pool. Found by the third review of #27 (2026-11).
-  A fix going forward: have `from_dict` ignore unknown keys. Nothing can
-  repair the versions already released.
+  Fixed going forward: `from_dict` now keeps unknown keys aside and
+  `to_dict` writes them back, so later versions load state from newer
+  versions and forks without losing their fields. Nothing can repair the
+  versions already released. Unknown top-level keys and unknown slot
+  `state` values are still not handled.
 - **One slot's failed warm stops `refresh` for the slots after it (known
   gap).** A `WarmError` in one slot ends the refresh loop; the later slots
   are not moved to base, and the failing slot, now stale, is retried first

@@ -319,7 +319,9 @@ costs the install and every `warmtree take` costs a fraction of a second.
 - **State is one JSON file with a file lock.** `state.json` lives in the pool
   directory and is rewritten atomically. `take` holds an OS file lock while it
   picks a slot, so two agents calling `take` at the same moment get two
-  different slots.
+  different slots. Slot fields written by a newer version or a fork are
+  kept as read, so an older version still loads the file and never drops
+  them.
 - **Standard library only.** warmtree has to run before your project's own
   dependencies exist. That is the whole point.
 
