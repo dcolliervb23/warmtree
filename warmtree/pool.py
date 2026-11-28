@@ -16,7 +16,7 @@ import secrets
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -159,17 +159,28 @@ class Slot:
     # Commits on a detached HEAD count as someone's work only past this
     # point: the parked commit itself may later be rewritten off base.
     parked: str | None = None
+    # Fields this version does not know, written by a newer version or a
+    # fork. Kept as read and written back unchanged, so loading never
+    # fails on them and saving never drops them.
+    extra: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def number(self) -> int:
         return int(self.name.rsplit("-", 1)[1])
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        extra = data.pop("extra")
+        # Known fields are written last, so they always win.
+        return {**extra, **data}
 
     @classmethod
     def from_dict(cls, data: dict) -> "Slot":
-        return cls(**data)
+        known = {f.name for f in fields(cls)} - {"extra"}
+        return cls(
+            **{key: value for key, value in data.items() if key in known},
+            extra={key: value for key, value in data.items() if key not in known},
+        )
 
 
 @dataclass
