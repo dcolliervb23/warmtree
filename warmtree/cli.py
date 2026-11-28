@@ -354,8 +354,9 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument(
         "--force",
         action="store_true",
-        help="also delete taken slots, waiting slots holding work, and adopted "
-        "folders outside the pool directory; their work is lost",
+        help="also delete taken slots, waiting slots holding work, slots in a "
+        "state this version does not know, and adopted folders outside the "
+        "pool directory; their work is lost",
     )
     remove.set_defaults(func=cmd_remove)
 
