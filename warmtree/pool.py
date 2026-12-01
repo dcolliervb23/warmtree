@@ -653,6 +653,9 @@ class Pool:
             if git.ref_exists(self.repo_root, remote_ref):
                 base_ref = remote_ref
 
+        if self.config.auto_sweep:
+            self._auto_sweep()
+
         # Shrink first: a surplus slot due for trimming must not have its
         # lockfiles re-warmed moments before deletion, and a warm failure
         # below must not cancel reclamation. Slots recovered from stale in
@@ -721,6 +724,25 @@ class Pool:
             self.dir.mkdir(parents=True, exist_ok=True)
             (self.dir / REFRESH_STAMP).touch()
         return results
+
+    def _auto_sweep(self) -> None:
+        """Sweep as part of refresh, so finished work rejoins the pool.
+
+        It runs before the slots are refreshed, so a slot released here is
+        brought up to date in the same pass. The fetch, if any, has already
+        happened. A sweep that fails is reported and the refresh goes on.
+        """
+        try:
+            results = self.sweep()
+        except (PoolError, git.GitError) as exc:
+            self.log(f"auto sweep failed: {exc}")
+            return
+        for item in results:
+            if item.action in ("released", "folded"):
+                self.log(
+                    f"auto sweep {item.action} {item.name} "
+                    f"({item.branch}): {item.reason}"
+                )
 
     def _shrink(self) -> None:
         """Trim surplus ready slots that idled past `shrink_after`.
