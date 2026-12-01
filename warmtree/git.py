@@ -280,6 +280,22 @@ def upstream_gone(repo: Path, branch: str) -> bool:
     return track == "[gone]"
 
 
+def never_moved(repo: Path, branch: str) -> bool:
+    """Whether the branch still points where it was created, per its reflog.
+
+    A branch just made for new work sits on a base commit, so it looks
+    merged until its first commit. Renames keep the same commit and do not
+    count as movement. Without a reflog there is no telling, so False.
+    """
+    try:
+        commits = run(
+            ["reflog", "show", "--format=%H", f"refs/heads/{branch}"], cwd=repo
+        ).split()
+    except GitError:
+        return False
+    return len(set(commits)) == 1
+
+
 def checkout_tracking_branch(path: Path, branch: str) -> None:
     """Create `branch` from origin/`branch` and track it, like checkout's DWIM."""
     run(["checkout", "--quiet", "--track", f"origin/{branch}"], cwd=path)

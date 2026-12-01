@@ -480,6 +480,7 @@ class Pool:
         older_than: str | None = None,
         *,
         confirm_discard: Callable[[Path, str, str], bool] | None = None,
+        keep_fresh: bool = False,
     ) -> list["Swept"]:
         """Fold finished work back into the pool.
 
@@ -495,6 +496,8 @@ class Pool:
         branch preserved.
         confirm_discard can approve discarding dirty files, but never
         overrides a live session's lease. Without it, dirty trees are skipped.
+        keep_fresh keeps branches with no commits yet, which otherwise count
+        as merged because they sit on a base commit.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -520,6 +523,8 @@ class Pool:
             return False
 
         def merged(branch: str) -> str | None:
+            if keep_fresh and git.never_moved(self.repo_root, branch):
+                return None
             if git.is_ancestor(self.repo_root, branch, base_ref):
                 return "merged"
             if git.is_squash_merged(self.repo_root, branch, base_ref, history):
@@ -527,6 +532,11 @@ class Pool:
             if git.upstream_gone(self.repo_root, branch):
                 return "upstream gone; branch kept"
             return None
+
+        def unfinished(branch: str) -> str:
+            if keep_fresh and git.never_moved(self.repo_root, branch):
+                return "no commits yet"
+            return "not merged"
 
         self._sync_branches()
         for slot in self.status():
@@ -546,7 +556,9 @@ class Pool:
                     results.append(Swept(slot.name, slot.branch, "skipped", str(exc)))
                 continue
             if not reason:
-                results.append(Swept(slot.name, slot.branch, "kept", "not merged"))
+                results.append(
+                    Swept(slot.name, slot.branch, "kept", unfinished(slot.branch))
+                )
                 continue
             try:
                 self.release(
@@ -574,7 +586,7 @@ class Pool:
                 continue
             reason = merged(branch)
             if not reason:
-                results.append(Swept(label, branch, "kept", "not merged"))
+                results.append(Swept(label, branch, "kept", unfinished(branch)))
                 continue
             if git.is_dirty(path) and not confirm(
                 path, branch, git.uncommitted_files(path)
@@ -733,7 +745,9 @@ class Pool:
         happened. A sweep that fails is reported and the refresh goes on.
         """
         try:
-            results = self.sweep()
+            # A fresh branch is most likely an agent that took its slot
+            # moments ago; with nobody watching, never take it back.
+            results = self.sweep(keep_fresh=True)
         except (PoolError, git.GitError) as exc:
             self.log(f"auto sweep failed: {exc}")
             return
