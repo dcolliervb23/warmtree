@@ -262,7 +262,22 @@ def fetch(repo: Path) -> None:
     """
     remotes = run(["remote"], cwd=repo).splitlines()
     if "origin" in remotes:
-        run(["fetch", "--quiet", "origin"], cwd=repo)
+        # --prune drops remote branches deleted upstream, which is how
+        # upstream_gone learns that a pull request's branch went away.
+        run(["fetch", "--quiet", "--prune", "origin"], cwd=repo)
+
+
+def upstream_gone(repo: Path, branch: str) -> bool:
+    """Whether the branch tracks a remote branch that no longer exists.
+
+    Hosts delete a pull request's branch when it merges, so this is the
+    signal that survives squash merges the patch match cannot see.
+    """
+    track = run(
+        ["for-each-ref", "--format=%(upstream:track)", f"refs/heads/{branch}"],
+        cwd=repo,
+    )
+    return track == "[gone]"
 
 
 def checkout_tracking_branch(path: Path, branch: str) -> None:

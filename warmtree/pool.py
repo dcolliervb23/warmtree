@@ -489,8 +489,10 @@ class Pool:
         motion, so their folders and dependencies join the pool. Dirty
         trees, unmerged branches, slots other live sessions hold, and
         anything that is not ours are skipped with a reason. Squash merges
-        are detected by matching the full branch patch to a base commit;
-        those slots are released with the local branch preserved.
+        are detected by matching the full branch patch to a base commit,
+        or by the branch's upstream having been deleted (as hosts do when a
+        pull request merges); those slots are released with the local
+        branch preserved.
         confirm_discard can approve discarding dirty files, but never
         overrides a live session's lease. Without it, dirty trees are skipped.
         """
@@ -522,6 +524,8 @@ class Pool:
                 return "merged"
             if git.is_squash_merged(self.repo_root, branch, base_ref, history):
                 return "squash merged; branch kept"
+            if git.upstream_gone(self.repo_root, branch):
+                return "upstream gone; branch kept"
             return None
 
         self._sync_branches()
