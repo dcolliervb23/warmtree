@@ -524,6 +524,7 @@ class Pool:
                 return "squash merged; branch kept"
             return None
 
+        self._sync_branches()
         for slot in self.status():
             if slot.state != "taken" or slot.branch is None:
                 continue
@@ -589,6 +590,31 @@ class Pool:
             except (PoolError, git.GitError) as exc:
                 results.append(Swept(label, branch, "skipped", str(exc)))
         return results
+
+    def _sync_branches(self) -> None:
+        """Record the branch each taken slot actually has checked out.
+
+        A branch renamed inside a slot (`git branch -m`) or switched with a
+        plain `git checkout` leaves state naming a branch the slot no longer
+        holds, and sweep would judge, and fail to release, the wrong one.
+        """
+        with self.locked():
+            slots = self.load_state()
+            changed = False
+            for slot in slots:
+                path = Path(slot.path)
+                if slot.state != "taken" or not path.is_dir():
+                    continue
+                if not git.owns_worktree(self.repo_root, path):
+                    continue
+                head = git.head_branch(path)
+                if head is None or head == slot.branch:
+                    continue
+                self.log(f"{slot.name}: recorded {slot.branch}, has {head} checked out")
+                slot.branch = head
+                changed = True
+            if changed:
+                self.save_state(slots)
 
     def _certified_delete(self, branch: str) -> None:
         """Remove a branch sweep has already certified as merged.
