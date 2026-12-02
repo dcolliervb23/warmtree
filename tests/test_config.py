@@ -59,6 +59,13 @@ def test_wrong_type_is_an_error():
         config.parse('[pool]\nsize = "3"\n')
 
 
+def test_auto_sweep_defaults_off_and_must_be_a_bool():
+    assert config.parse("").auto_sweep is False
+    assert config.parse("[pool]\nauto_sweep = true\n").auto_sweep is True
+    with pytest.raises(ConfigError, match="auto_sweep"):
+        config.parse('[pool]\nauto_sweep = "yes"\n')
+
+
 def test_negative_size_is_an_error():
     with pytest.raises(ConfigError, match="size"):
         config.parse("[pool]\nsize = -1\n")

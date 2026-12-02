@@ -480,6 +480,7 @@ class Pool:
         older_than: str | None = None,
         *,
         confirm_discard: Callable[[Path, str, str], bool] | None = None,
+        keep_fresh: bool = False,
     ) -> list["Swept"]:
         """Fold finished work back into the pool.
 
@@ -489,10 +490,14 @@ class Pool:
         motion, so their folders and dependencies join the pool. Dirty
         trees, unmerged branches, slots other live sessions hold, and
         anything that is not ours are skipped with a reason. Squash merges
-        are detected by matching the full branch patch to a base commit;
-        those slots are released with the local branch preserved.
+        are detected by matching the full branch patch to a base commit,
+        or by the branch's upstream having been deleted (as hosts do when a
+        pull request merges); those slots are released with the local
+        branch preserved.
         confirm_discard can approve discarding dirty files, but never
         overrides a live session's lease. Without it, dirty trees are skipped.
+        keep_fresh keeps branches with no commits yet, which otherwise count
+        as merged because they sit on a base commit.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -518,12 +523,22 @@ class Pool:
             return False
 
         def merged(branch: str) -> str | None:
+            if keep_fresh and git.never_moved(self.repo_root, branch):
+                return None
             if git.is_ancestor(self.repo_root, branch, base_ref):
                 return "merged"
             if git.is_squash_merged(self.repo_root, branch, base_ref, history):
                 return "squash merged; branch kept"
+            if git.upstream_gone(self.repo_root, branch):
+                return "upstream gone; branch kept"
             return None
 
+        def unfinished(branch: str) -> str:
+            if keep_fresh and git.never_moved(self.repo_root, branch):
+                return "no commits yet"
+            return "not merged"
+
+        self._sync_branches()
         for slot in self.status():
             if slot.state != "taken" or slot.branch is None:
                 continue
@@ -541,7 +556,9 @@ class Pool:
                     results.append(Swept(slot.name, slot.branch, "skipped", str(exc)))
                 continue
             if not reason:
-                results.append(Swept(slot.name, slot.branch, "kept", "not merged"))
+                results.append(
+                    Swept(slot.name, slot.branch, "kept", unfinished(slot.branch))
+                )
                 continue
             try:
                 self.release(
@@ -569,7 +586,7 @@ class Pool:
                 continue
             reason = merged(branch)
             if not reason:
-                results.append(Swept(label, branch, "kept", "not merged"))
+                results.append(Swept(label, branch, "kept", unfinished(branch)))
                 continue
             if git.is_dirty(path) and not confirm(
                 path, branch, git.uncommitted_files(path)
@@ -589,6 +606,31 @@ class Pool:
             except (PoolError, git.GitError) as exc:
                 results.append(Swept(label, branch, "skipped", str(exc)))
         return results
+
+    def _sync_branches(self) -> None:
+        """Record the branch each taken slot actually has checked out.
+
+        A branch renamed inside a slot (`git branch -m`) or switched with a
+        plain `git checkout` leaves state naming a branch the slot no longer
+        holds, and sweep would judge, and fail to release, the wrong one.
+        """
+        with self.locked():
+            slots = self.load_state()
+            changed = False
+            for slot in slots:
+                path = Path(slot.path)
+                if slot.state != "taken" or not path.is_dir():
+                    continue
+                if not git.owns_worktree(self.repo_root, path):
+                    continue
+                head = git.head_branch(path)
+                if head is None or head == slot.branch:
+                    continue
+                self.log(f"{slot.name}: recorded {slot.branch}, has {head} checked out")
+                slot.branch = head
+                changed = True
+            if changed:
+                self.save_state(slots)
 
     def _certified_delete(self, branch: str) -> None:
         """Remove a branch sweep has already certified as merged.
@@ -622,6 +664,9 @@ class Pool:
             remote_ref = f"origin/{base_ref}"
             if git.ref_exists(self.repo_root, remote_ref):
                 base_ref = remote_ref
+
+        if self.config.auto_sweep:
+            self._auto_sweep()
 
         # Shrink first: a surplus slot due for trimming must not have its
         # lockfiles re-warmed moments before deletion, and a warm failure
@@ -691,6 +736,27 @@ class Pool:
             self.dir.mkdir(parents=True, exist_ok=True)
             (self.dir / REFRESH_STAMP).touch()
         return results
+
+    def _auto_sweep(self) -> None:
+        """Sweep as part of refresh, so finished work rejoins the pool.
+
+        It runs before the slots are refreshed, so a slot released here is
+        brought up to date in the same pass. The fetch, if any, has already
+        happened. A sweep that fails is reported and the refresh goes on.
+        """
+        try:
+            # A fresh branch is most likely an agent that took its slot
+            # moments ago; with nobody watching, never take it back.
+            results = self.sweep(keep_fresh=True)
+        except (PoolError, git.GitError) as exc:
+            self.log(f"auto sweep failed: {exc}")
+            return
+        for item in results:
+            if item.action in ("released", "folded"):
+                self.log(
+                    f"auto sweep {item.action} {item.name} "
+                    f"({item.branch}): {item.reason}"
+                )
 
     def _shrink(self) -> None:
         """Trim surplus ready slots that idled past `shrink_after`.

@@ -37,6 +37,9 @@ class Config:
     # How long surplus ready slots may sit unused before refresh trims the
     # pool back down to `size`. "off" keeps every slot forever.
     shrink_after: str = "14d"
+    # Whether refresh (including the background self-refresh) first sweeps
+    # finished work back into the pool, as `warmtree sweep` would.
+    auto_sweep: bool = False
 
 
 # Which keys live in which table, and the TOML type each must have.
@@ -52,6 +55,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "git_hooks": bool,
         "refresh_every": str,
         "shrink_after": str,
+        "auto_sweep": bool,
     },
     "warm": {"run": list, "copy": list, "env": bool},
 }
@@ -176,6 +180,7 @@ lockfiles = {lockfiles_toml}  # re-warm a slot only when one of these changes
 # git_hooks = false          # run the repo's git hooks during pool operations
 # refresh_every = "24h"      # self-refresh when the pool is staler; "off" disables
 # shrink_after = "14d"       # trim unused surplus slots back to size; "off" keeps them
+# auto_sweep = false         # sweep merged work back into the pool at each refresh
 
 [warm]
 run = []                     # run inside a slot at fill and refresh, e.g. ["npm ci"]
