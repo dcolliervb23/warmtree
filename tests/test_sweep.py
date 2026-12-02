@@ -382,3 +382,105 @@ def test_sweep_old_unmerged_preserves_branch(repo: Path):
     assert pool.sweep()[0].action == "kept"
     assert pool.sweep(older_than="7d")[0].action == "released"
     assert git.branch_exists(repo, "old-work")
+
+
+def test_sweep_follows_a_branch_renamed_inside_the_slot(repo: Path):
+    pool = Pool(repo, Config(size=1))
+    pool.fill()
+    slot, _ = pool.take("scratch-name")
+    path = Path(slot.path)
+    run_git("branch", "-m", "real-name", cwd=path)
+    (path / "f.txt").write_text("x\n")
+    run_git("add", ".", cwd=path)
+    run_git("commit", "-q", "-m", "work", cwd=path)
+    merge_into_main(repo, "real-name")
+
+    [item] = pool.sweep()
+
+    assert item.branch == "real-name"
+    assert item.action == "released"
+    assert pool.status()[0].state == "ready"
+
+
+def pushed_clone(repo: Path, tmp_path: Path, branch: str) -> tuple[Path, Path]:
+    """A clone with a slot whose branch was pushed with an upstream."""
+    clone = tmp_path / "clone"
+    run_git("clone", "-q", str(repo), str(clone), cwd=tmp_path)
+    run_git("config", "user.email", "t@t", cwd=clone)
+    run_git("config", "user.name", "t", cwd=clone)
+    pool = Pool(clone, Config(size=1))
+    pool.fill()
+    slot, _ = pool.take(branch)
+    path = Path(slot.path)
+    (path / "f.txt").write_text("x\n")
+    run_git("add", ".", cwd=path)
+    run_git("commit", "-q", "-m", "work", cwd=path)
+    run_git("push", "-q", "-u", "origin", branch, cwd=path)
+    return clone, path
+
+
+def test_sweep_releases_slot_whose_upstream_was_deleted(repo: Path, tmp_path: Path):
+    clone, path = pushed_clone(repo, tmp_path, "shipped")
+    tip = git.rev_parse(clone, "shipped")
+    # The host merged it some way sweep cannot see, then deleted the branch.
+    run_git("branch", "-D", "shipped", cwd=repo)
+
+    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
+
+    assert item.action == "released"
+    assert item.reason == "upstream gone; branch kept"
+    assert git.rev_parse(clone, "shipped") == tip
+    assert git.head_branch(path) is None
+
+
+def test_sweep_keeps_slot_whose_upstream_still_exists(repo: Path, tmp_path: Path):
+    clone, path = pushed_clone(repo, tmp_path, "in-review")
+
+    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
+
+    assert item.action == "kept"
+    assert git.head_branch(path) == "in-review"
+
+
+def test_sweep_skips_dirty_slot_whose_upstream_was_deleted(repo: Path, tmp_path: Path):
+    clone, path = pushed_clone(repo, tmp_path, "shipped")
+    run_git("branch", "-D", "shipped", cwd=repo)
+    (path / "notes.txt").write_text("keep me\n")
+
+    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
+
+    assert item.action == "skipped"
+    assert (path / "notes.txt").read_text() == "keep me\n"
+
+
+@pytest.mark.parametrize("auto_sweep", [True, False])
+def test_refresh_sweeps_only_when_auto_sweep_is_on(repo: Path, auto_sweep: bool):
+    pool = Pool(repo, Config(size=1, auto_sweep=auto_sweep))
+    pool.fill()
+    slot, _ = pool.take("done")
+    (Path(slot.path) / "f.txt").write_text("x\n")
+    run_git("add", ".", cwd=Path(slot.path))
+    run_git("commit", "-q", "-m", "done", cwd=Path(slot.path))
+    merge_into_main(repo, "done")
+
+    refreshed = pool.refresh()
+
+    if auto_sweep:
+        # Released and brought onto the new base in the same pass.
+        assert [r.slot.name for r in refreshed] == [slot.name]
+        assert pool.status()[0].state == "ready"
+    else:
+        assert refreshed == []
+        assert pool.status()[0].state == "taken"
+
+
+def test_auto_sweep_keeps_a_slot_with_no_commits_yet(repo: Path):
+    pool = Pool(repo, Config(size=1, auto_sweep=True))
+    pool.fill()
+    pool.take("just-started")  # sits on main, so it looks merged
+
+    pool.refresh()
+
+    assert pool.taken("just-started").state == "taken"
+    [item] = pool.sweep(keep_fresh=True)
+    assert item.reason == "no commits yet"
