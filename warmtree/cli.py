@@ -343,7 +343,9 @@ def build_parser() -> argparse.ArgumentParser:
         "slots, and adopted slots whose folder still lives outside the pool "
         "directory, are refused without --force. So is a waiting slot "
         "holding someone's work: a branch checked out by hand (it is marked "
-        "taken), a paused rebase or bisect, or commits on its detached HEAD.",
+        "taken), a paused rebase or bisect, or commits on its detached HEAD. "
+        "So is a slot in a state this version does not know, written by a "
+        "newer warmtree or a fork.",
     )
     remove.add_argument(
         "names", nargs="*", metavar="SLOT", help="slots to delete, e.g. slot-3"
@@ -352,8 +354,9 @@ def build_parser() -> argparse.ArgumentParser:
     remove.add_argument(
         "--force",
         action="store_true",
-        help="also delete taken slots, waiting slots holding work, and adopted "
-        "folders outside the pool directory; their work is lost",
+        help="also delete taken slots, waiting slots holding work, slots in a "
+        "state this version does not know, and adopted folders outside the "
+        "pool directory; their work is lost",
     )
     remove.set_defaults(func=cmd_remove)
 
@@ -892,7 +895,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         items = []
         for slot in slots:
-            item = slot.to_dict()
+            item = slot.known_dict()
             if sizes is not None:
                 item["du_bytes"] = sizes[slot.name]
             items.append(item)
