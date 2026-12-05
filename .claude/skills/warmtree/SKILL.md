@@ -186,6 +186,7 @@ abandoned.
 | `slot-N has a <rebase or bisect> in progress; left alone` or `slot-N has commits on its detached HEAD that no branch holds; left alone` | Someone is working in a waiting slot without a branch. warmtree will not reset, trim, or hand it out. | Tell the user. Never finish, abort, or discard their work to free the slot. |
 | `slot-N folder is missing; skipped (run warmtree doctor)` | The slot's folder was deleted by hand; `refresh` and `take` skip it. | Run `warmtree doctor`; `--fix` drops the entry. |
 | `<slots> holds work that removing would delete; use --force` | `remove` found someone's work in a waiting slot. | Tell the user what is there; never add `--force` on your own. |
+| `slot-N is in state '<state>', which this version of warmtree does not know; use the version that wrote it, or use --force` | A newer warmtree or a fork marked the slot, and this version cannot tell whether it holds work. | Tell the user; run `remove` from the version that wrote the state. Never add `--force` on your own. |
 
 ## Quick reference
 
@@ -202,7 +203,7 @@ abandoned.
 | `warmtree fill` | Create and warm missing slots. |
 | `warmtree refresh [--fetch]` | Move waiting slots to base (`origin/<base>` with `--fetch`), re-warm where lockfiles changed, trim long-idle surplus. Never touches a slot holding someone's work. |
 | `warmtree doctor [--fix]` | Report drift between pool state, git, and disk; `--fix` applies the safe repairs. |
-| `warmtree remove <slot...> [--all] [--force]` | Delete slots and their dependencies. Refuses taken slots and slots holding work without `--force`. Only when the user asks. |
+| `warmtree remove <slot...> [--all] [--force]` | Delete slots and their dependencies. Refuses taken slots, slots holding work, and slots in a state this version does not know without `--force`. Only when the user asks. |
 | `warmtree adopt <path>` | Register an existing hand-made worktree as a taken slot, in place. |
 | `warmtree sweep [--fetch] [--detached] [--dry-run]` | Fold every merged branch's slot or worktree back into the pool, including slots whose branch was squash-merged (the branch is kept), and remove idle worktrees nested in slots that nothing was done in. `--detached` also removes idle, clean detached checkouts already merged into base; anything holding work stays. `--dry-run` changes nothing and lists what it would clean up and what needs the user. |
 
