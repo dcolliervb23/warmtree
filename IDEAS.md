@@ -106,13 +106,6 @@ Append here instead of expanding DESIGN.md.
   `--force`). Kept fields are never updated by an older version, so any
   field a newer version adds must be safe to read stale. Found by the
   review of #32 (2026-11).
-- **One slot's failed warm stops `refresh` for the slots after it (known
-  gap).** A `WarmError` in one slot ends the refresh loop; the later slots
-  are not moved to base, and the failing slot, now stale, is retried first
-  next time, so they wait until it is fixed. Older than #29 and the same
-  for copy and run failures. A fix would collect per-slot errors, finish
-  the loop, and report them together. Found by the review of #29 (2026-11).
-
 - **Sweep gaps found reviewing PR #30 (left alone, all keep rather than
   delete, except the first).**
   - A hand-made file inside a wholly ignored rebuildable folder (`build/.env`

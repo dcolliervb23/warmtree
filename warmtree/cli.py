@@ -381,7 +381,9 @@ def build_parser() -> argparse.ArgumentParser:
         "with a branch checked out by hand is marked taken on that branch, "
         "and one with a paused rebase or bisect, or commits on its detached "
         "HEAD, is left alone. So is a slot folder that is no longer this "
-        "repo's worktree, and a missing one is skipped for doctor.",
+        "repo's worktree, and a missing one is skipped for doctor. A slot "
+        "that fails to reset or warm is marked stale and reported, and the "
+        "rest are still refreshed; the exit code is 1 if any slot failed.",
         epilog="example: a pool that tracks origin nightly, keeps 3 ready, "
         "and forgets burst slots after a week -- .warmtree.toml: "
         '[pool] size = 3, refresh_every = "24h", shrink_after = "7d"',
