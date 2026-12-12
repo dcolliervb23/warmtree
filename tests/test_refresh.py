@@ -1,5 +1,6 @@
 """Warming during fill, and refresh against real repos."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -191,9 +192,56 @@ def test_refresh_failure_marks_slot_stale(warm_repo: Path):
     pool.fill()
     commit_file(warm_repo, "uv.lock", "v2\n")
 
-    with pytest.raises(WarmError):
-        Pool(
-            warm_repo, Config(size=2, lockfiles=("uv.lock",), run=("exit 2",))
-        ).refresh()
+    results = Pool(
+        warm_repo, Config(size=2, lockfiles=("uv.lock",), run=("exit 2",))
+    ).refresh()
 
-    assert pool.status()[0].state == "stale"
+    assert all("exited with code 2" in r.error for r in results)
+    assert [slot.state for slot in pool.status()] == ["stale", "stale"]
+
+
+# Fails only in slot-1, so one slot's failure can be told from the others'.
+FAIL_IN_SLOT_1 = (
+    f"{sys.executable} -c "
+    "\"import os, sys; sys.exit(os.environ['WARMTREE_SLOT'] == '1')\""
+)
+
+
+def test_refresh_keeps_going_past_a_slot_that_fails_to_warm(warm_repo: Path):
+    pool = Pool(warm_repo, WARM)
+    pool.fill()
+    commit_file(warm_repo, "uv.lock", "v2\n")
+    tip = git.rev_parse(warm_repo, "HEAD")
+
+    failing = Config(size=2, lockfiles=("uv.lock",), run=(FAIL_IN_SLOT_1,))
+    results = Pool(warm_repo, failing).refresh()
+
+    assert [(r.slot.name, r.error is None) for r in results] == [
+        ("slot-1", False),
+        ("slot-2", True),
+    ]
+    assert "exited with code 1" in results[0].error
+    first, second = pool.status()
+    assert (first.state, second.state) == ("stale", "ready")
+    assert git.rev_parse(Path(second.path), "HEAD") == tip
+
+
+def test_a_git_failure_in_one_slot_marks_it_stale_and_refresh_goes_on(
+    warm_repo: Path,
+):
+    pool = Pool(warm_repo, WARM)
+    first, second = pool.fill()
+    commit_file(warm_repo, "new.txt", "later\n")
+    tip = git.rev_parse(warm_repo, "HEAD")
+    # A leftover index.lock makes git refuse to check anything out there.
+    lock = git.run(["rev-parse", "--git-path", "index.lock"], cwd=Path(first.path))
+    (Path(first.path) / lock.strip()).write_text("")
+
+    results = pool.refresh()
+
+    assert results[0].slot.name == "slot-1"
+    assert "index.lock" in results[0].error
+    assert results[1].error is None
+    states = {slot.name: slot.state for slot in pool.status()}
+    assert states == {"slot-1": "stale", "slot-2": "ready"}
+    assert git.rev_parse(Path(second.path), "HEAD") == tip
