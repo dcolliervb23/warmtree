@@ -106,6 +106,14 @@ Append here instead of expanding DESIGN.md.
   `--force`). Kept fields are never updated by an older version, so any
   field a newer version adds must be safe to read stale. Found by the
   review of #32 (2026-11).
+- **Refresh and fill failures left alone after #33 (known gaps).** #33 made
+  `refresh` mark a slot stale and go on when its reset or warm fails. Still
+  not handled: an `OSError` in that stretch (an unreadable lockfile, the
+  slot folder deleted between the check and the reset) aborts the pass and
+  leaves the slot `warming`, as an interrupt does; the reclaim change for
+  slots whose warm died covers both. And `fill` (with `size N` growing)
+  still stops at the first slot whose warm fails, so the rest are created
+  by the next `fill`. Found by the review of #33 (2026-12).
 - **Sweep gaps found reviewing PR #30 (left alone, all keep rather than
   delete, except the first).**
   - A hand-made file inside a wholly ignored rebuildable folder (`build/.env`

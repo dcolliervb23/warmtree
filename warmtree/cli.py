@@ -383,7 +383,8 @@ def build_parser() -> argparse.ArgumentParser:
         "HEAD, is left alone. So is a slot folder that is no longer this "
         "repo's worktree, and a missing one is skipped for doctor. A slot "
         "that fails to reset or warm is marked stale and reported, and the "
-        "rest are still refreshed; the exit code is 1 if any slot failed.",
+        "rest are still refreshed; the exit code is 1 if any slot failed. "
+        "Refuses, changing nothing, when the base branch does not exist.",
         epilog="example: a pool that tracks origin nightly, keeps 3 ready, "
         "and forgets burst slots after a week -- .warmtree.toml: "
         '[pool] size = 3, refresh_every = "24h", shrink_after = "7d"',
@@ -444,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Print a table of every slot: name, state, branch, age, "
         "last warm, and path. States: ready (warm, free to take), taken (a "
         "branch is checked out), warming (run commands executing), stale "
-        "(the last warm failed; refresh retries it).",
+        "(the last warm or reset failed; refresh retries it).",
     )
     status.add_argument(
         "--json",
