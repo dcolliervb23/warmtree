@@ -7,7 +7,7 @@ import pytest
 
 from warmtree import git
 from warmtree.config import Config
-from warmtree.pool import Pool
+from warmtree.pool import Pool, PoolError
 from warmtree.warm import WarmError
 
 # Appends one line per run, so the line count is the number of times `run` ran.
@@ -245,3 +245,16 @@ def test_a_git_failure_in_one_slot_marks_it_stale_and_refresh_goes_on(
     states = {slot.name: slot.state for slot in pool.status()}
     assert states == {"slot-1": "stale", "slot-2": "ready"}
     assert git.rev_parse(Path(second.path), "HEAD") == tip
+
+
+def test_a_missing_base_fails_refresh_before_any_slot_is_touched(warm_repo: Path):
+    on_main = Config(size=2, base="main", lockfiles=("uv.lock",), run=(MARK,))
+    pool = Pool(warm_repo, on_main)
+    pool.fill()
+    # The default branch renamed, the config not yet updated.
+    git.run(["branch", "-m", "main", "trunk"], cwd=warm_repo)
+
+    with pytest.raises(PoolError, match="base branch 'main' not found"):
+        pool.refresh()
+
+    assert [slot.state for slot in pool.status()] == ["ready", "ready"]
