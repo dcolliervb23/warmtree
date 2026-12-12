@@ -890,6 +890,14 @@ class Pool:
             remote_ref = f"origin/{base_ref}"
             if git.ref_exists(self.repo_root, remote_ref):
                 base_ref = remote_ref
+        # Checked before any slot is marked warming: a slot left warming by
+        # a failed lookup would never be finished, and every slot would fail
+        # the same way.
+        if not git.ref_exists(self.repo_root, base_ref):
+            raise PoolError(
+                f"base branch {base_ref!r} not found; set [pool] base in "
+                ".warmtree.toml to the branch slots should park on"
+            )
 
         # Shrink first: a surplus slot due for trimming must not have its
         # lockfiles re-warmed moments before deletion, and a warm failure
@@ -914,10 +922,10 @@ class Pool:
                 if self._leave_alone(slot):
                     self.save_state(slots)
                     continue
+                base_commit = git.rev_parse(self.repo_root, base_ref)
                 was_stale = slot.state == "stale"
                 slot.state = "warming"
                 self.save_state(slots)
-                base_commit = git.rev_parse(self.repo_root, base_ref)
 
             path = Path(slot.path)
             try:
