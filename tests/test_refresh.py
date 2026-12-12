@@ -202,7 +202,7 @@ def test_refresh_failure_marks_slot_stale(warm_repo: Path):
 
 # Fails only in slot-1, so one slot's failure can be told from the others'.
 FAIL_IN_SLOT_1 = (
-    f"{sys.executable} -c "
+    f'"{sys.executable}" -c '
     "\"import os, sys; sys.exit(os.environ['WARMTREE_SLOT'] == '1')\""
 )
 

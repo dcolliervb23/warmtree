@@ -1,5 +1,6 @@
 """refresh and warming through the command line."""
 
+import sys
 from pathlib import Path
 
 import pytest
@@ -76,13 +77,17 @@ def test_failed_warm_is_reported_and_shows_stale(
     assert "stale" in capsys.readouterr().out
 
 
-# A TOML literal string, so the quotes inside need no escaping.
-FAIL_IN_SLOT_1 = """[pool]
+FAIL_IN_SLOT_1_COMMAND = (
+    f'"{sys.executable}" -c '
+    "\"import os, sys; sys.exit(os.environ['WARMTREE_SLOT'] == '1')\""
+)
+# A TOML literal string, so the quotes and Windows backslashes need no escaping.
+FAIL_IN_SLOT_1 = f"""[pool]
 size = 2
 lockfiles = ["uv.lock"]
 
 [warm]
-run = ['''python -c "import os, sys; sys.exit(os.environ['WARMTREE_SLOT'] == '1')"''']
+run = ['''{FAIL_IN_SLOT_1_COMMAND}''']
 """
 
 
