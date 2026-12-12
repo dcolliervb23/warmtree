@@ -217,6 +217,7 @@ class Refreshed:
     slot: Slot
     moved: bool  # HEAD moved to a newer base commit
     rewarmed: bool  # the run commands executed again
+    error: str | None = None  # why this slot failed; it is now stale
 
 
 @dataclass
@@ -875,6 +876,9 @@ class Pool:
         are refreshed. The run commands only execute again when a lockfile
         hash changed or the slot's last warm failed.
 
+        A slot that fails to reset or warm is marked stale, its error is
+        recorded on its result, and the rest of the pool is still refreshed.
+
         With fetch=True the remote is fetched first and slots park on
         `origin/<base>` where it exists, so they track the remote even when
         the local base branch is behind. The local branch itself is never
@@ -916,14 +920,28 @@ class Pool:
                 base_commit = git.rev_parse(self.repo_root, base_ref)
 
             path = Path(slot.path)
-            moved = git.rev_parse(path, "HEAD") != base_commit
-            git.reset_to_detached(path, base_commit)
+            try:
+                moved = git.rev_parse(path, "HEAD") != base_commit
+                git.reset_to_detached(path, base_commit)
+            except git.GitError as error:
+                # Left warming, nothing would ever finish the slot. Stale is
+                # the state the next refresh knows how to recover.
+                slot = self._update_slot(slot.name, state="stale")
+                results.append(Refreshed(slot, False, False, error=str(error)))
+                continue
             slot = self._update_slot(slot.name, parked=base_commit)
             lockfiles_changed = (
                 warm.hash_lockfiles(path, self.config.lockfiles) != slot.lockfiles
             )
             rewarm = was_stale or lockfiles_changed
-            slot = self._warm(slot, run=rewarm)
+            try:
+                slot = self._warm(slot, run=rewarm)
+            except warm.WarmError as error:
+                # _warm has marked it stale. One slot's broken warm must not
+                # keep the rest of the pool from moving to base.
+                slot = self._update_slot(slot.name)
+                results.append(Refreshed(slot, moved, rewarm, error=str(error)))
+                continue
             results.append(Refreshed(slot, moved, rewarm))
         if fetch or results:
             # A no-op pass over an empty pool must not mark it fresh, or

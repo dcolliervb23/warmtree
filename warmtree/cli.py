@@ -847,11 +847,17 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     if not results:
         print("nothing to refresh")
         return 0
+    failed = False
     for result in results:
+        if result.error is not None:
+            fail(f"{result.slot.name}: {result.error}")
+            note(f"{result.slot.name} is marked stale; `warmtree refresh` retries it")
+            failed = True
+            continue
         base = "moved to base" if result.moved else "at base"
         warmth = "re-warmed" if result.rewarmed else "still warm"
         print(f"{result.slot.name}: {base}, {warmth}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_size(args: argparse.Namespace) -> int:
