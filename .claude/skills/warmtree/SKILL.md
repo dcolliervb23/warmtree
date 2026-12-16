@@ -74,6 +74,11 @@ warmtree take <branch>
 `take` prints the slot's absolute path on stdout. Record that path; it is
 your handle for everything that follows.
 
+Take the slot under the branch's real name when you know it. If you take
+it under a placeholder and rename the branch later, `release` no longer
+finds the slot by the new name; `sweep` follows the rename once the
+placeholder branch is gone.
+
 Do not plan around `cd`. Agent harnesses reset the working directory
 between commands, and file tools resolve relative paths against the
 directory the session started in — so a `cd` into the slot quietly stops
@@ -179,6 +184,7 @@ abandoned.
 | `kept <path>: nested in <slot>, but <reason>` | A worktree inside that slot (often one a tool made) may hold work, so `sweep` kept it; a merged slot holding it stays taken. | Tell the user the reason; they decide whether to remove it. Never remove it yourself. |
 | `kept slot-N: <merged or squash-merged>, but holds slot-M` | Another slot lives inside this one, so releasing it would reset or move that slot. | Nothing; once slot-M is released, `sweep` releases this one. |
 | `kept slot-N: <merged or squash-merged>, but nested worktree <path> <reason>` | The slot's branch landed, but a worktree inside it must stay, so the slot stays taken. | Tell the user about the nested worktree; once it is gone, `sweep` releases the slot. |
+| `<slot> (<branch>): <reason> (taken as <name>)` | The slot was taken as `<name>`, that branch no longer exists, and `sweep` judged the branch the slot has checked out instead. | Nothing; it is handled like any other slot on `<branch>`. |
 | `skipped <slot> (<branch>): <git error>` | Releasing that slot failed; sweep moved on to the rest. | Show the user the error; retry `warmtree release <branch>` once it is fixed. |
 | ``slot-N is no longer a working tree of this repository; run `warmtree doctor` `` or `slot-N directory is missing` | The slot's folder was deleted or replaced outside warmtree. | Run `warmtree doctor` and show the user its report; ask before `--fix`. |
 | `kept branch <x>: it has commits that are not merged` or `kept branch <x>: it is the base branch` | `release` returned the slot but kept the branch on purpose. | Nothing; never delete the branch yourself. Ask the user before deleting an unmerged branch. |
@@ -225,7 +231,9 @@ work. Show the user the "needs you" list and leave those trees alone: never
 discard work to make sweep take them. For taken slots, sweep recognizes a
 squash merge when base holds the branch's exact change (hand-made worktrees
 still need a real merge); one edited while merging still looks unmerged and
-stays in flight, so release it only once the user confirms it is merged. Worktrees your tools create inside a slot are removed by sweep
+stays in flight, so release it only once the user confirms it is merged.
+A slot whose branch was renamed after the take is judged by the branch it
+has checked out, once the name it was taken under is gone. Worktrees your tools create inside a slot are removed by sweep
 only when idle and untouched since they were made; never leave work in one
 expecting it to survive, and never delete one that sweep kept. `--detached` deletes detached checkouts rather than folding
 them; add it only when the user asks to remove old detached checkouts.
