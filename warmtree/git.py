@@ -399,6 +399,23 @@ def branch_exists(repo: Path, name: str) -> bool:
     return True
 
 
+def committed_on(repo: Path, branch: str) -> bool:
+    """Whether the branch's reflog shows a commit made on it here.
+
+    A branch only created, fast-forwarded, or reset holds no work of its
+    own. Without a reflog (expired, or logging turned off) the answer is
+    False, which callers treat as the cautious one.
+    """
+    try:
+        subjects = run(
+            ["reflog", "show", "--format=%gs", f"refs/heads/{branch}", "--"],
+            cwd=repo,
+        )
+    except GitError:
+        return False
+    return any(line.startswith("commit") for line in subjects.splitlines())
+
+
 def ref_exists(repo: Path, ref: str) -> bool:
     """Whether `ref` resolves to a commit; remote refs included."""
     try:
