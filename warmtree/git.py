@@ -400,11 +400,12 @@ def branch_exists(repo: Path, name: str) -> bool:
 
 
 def committed_on(repo: Path, branch: str) -> bool:
-    """Whether the branch's reflog shows a commit made on it here.
+    """Whether the branch's reflog shows a commit made on it.
 
-    A branch only created, fast-forwarded, or reset holds no work of its
-    own. Without a reflog (expired, or logging turned off) the answer is
-    False, which callers treat as the cautious one.
+    The whole reflog counts, not only the time since a slot was taken. A
+    branch only created, fast-forwarded, merged into, or reset shows none.
+    Without a reflog (expired, or logging turned off) the answer is False,
+    which callers treat as the cautious one.
     """
     try:
         subjects = run(
