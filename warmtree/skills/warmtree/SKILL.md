@@ -162,7 +162,9 @@ abandoned.
 
 | Symptom | Meaning | Do this |
 |---|---|---|
-| `stale` in `warmtree status` | The last warm failed in that slot. | `warmtree refresh` retries and prints the failing command's output. |
+| `stale` in `warmtree status` | The last warm or reset failed in that slot. | `warmtree refresh` retries and prints the error. |
+| `base branch '<name>' not found; set [pool] base in .warmtree.toml ...` | `refresh` found no branch to park slots on, usually because the default branch was renamed or deleted. Nothing was changed. | Ask the user which branch slots should park on before editing `[pool] base`. |
+| `warmtree: slot-N: <error>`, then `slot-N is marked stale` from `warmtree refresh` | `refresh` could not reset or warm that slot. The other slots were still refreshed, and the command exits 1. | Show the user the error; `warmtree refresh` retries the slot once the cause is fixed. |
 | `[warm] copy entries must be paths inside the repo: '<entry>'` | `.warmtree.toml` lists an absolute or `..` path under `copy`, which could write outside a slot. | Tell the user; only they should edit the config. |
 | `could not copy <name> into the slot: <error>` | A `copy` file could not be written into that slot (unreadable, not UTF-8, or its folder links outside the slot); the slot is marked stale. | Show the user the error; `warmtree refresh` retries once it is fixed. |
 | `warmtree: fatal: not a git repository` | You are outside the repo. | `cd` into the repo or any of its worktrees. |

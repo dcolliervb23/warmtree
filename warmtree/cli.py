@@ -381,7 +381,10 @@ def build_parser() -> argparse.ArgumentParser:
         "with a branch checked out by hand is marked taken on that branch, "
         "and one with a paused rebase or bisect, or commits on its detached "
         "HEAD, is left alone. So is a slot folder that is no longer this "
-        "repo's worktree, and a missing one is skipped for doctor.",
+        "repo's worktree, and a missing one is skipped for doctor. A slot "
+        "that fails to reset or warm is marked stale and reported, and the "
+        "rest are still refreshed; the exit code is 1 if any slot failed. "
+        "Refuses, changing nothing, when the base branch does not exist.",
         epilog="example: a pool that tracks origin nightly, keeps 3 ready, "
         "and forgets burst slots after a week -- .warmtree.toml: "
         '[pool] size = 3, refresh_every = "24h", shrink_after = "7d"',
@@ -442,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Print a table of every slot: name, state, branch, age, "
         "last warm, and path. States: ready (warm, free to take), taken (a "
         "branch is checked out), warming (run commands executing), stale "
-        "(the last warm failed; refresh retries it).",
+        "(the last warm or reset failed; refresh retries it).",
     )
     status.add_argument(
         "--json",
@@ -847,11 +850,17 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     if not results:
         print("nothing to refresh")
         return 0
+    failed = False
     for result in results:
+        if result.error is not None:
+            fail(f"{result.slot.name}: {result.error}")
+            note(f"{result.slot.name} is marked stale; `warmtree refresh` retries it")
+            failed = True
+            continue
         base = "moved to base" if result.moved else "at base"
         warmth = "re-warmed" if result.rewarmed else "still warm"
         print(f"{result.slot.name}: {base}, {warmth}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_size(args: argparse.Namespace) -> int:
