@@ -290,10 +290,12 @@ def build_parser() -> argparse.ArgumentParser:
         "unmerged branches, and slots other sessions hold are skipped with "
         "a reason. A taken slot whose branch was squash-merged (its whole "
         "change is one commit on base) is released too, and the branch "
-        "kept. Worktrees a tool made inside a slot are removed when nothing "
-        "was done in them since they were made and they pass the checks "
-        "below; the rest are listed, and a merged slot still holding one "
-        "is not released. With --detached, clean hand-made "
+        "kept. A slot taken under a placeholder branch that no longer "
+        "exists is judged by the branch it has checked out, if commits were "
+        "made on that branch. Worktrees a tool made inside a slot are "
+        "removed when nothing was done in them since they were made and they "
+        "pass the checks below; the rest are listed, and a merged slot "
+        "still holding one is not released. With --detached, clean hand-made "
         "worktrees parked on a detached HEAD whose commit is an ancestor "
         "of base are removed, unless they are locked, mid-operation, hold "
         "commits or nested repositories only they have, hold ignored files "
@@ -746,7 +748,7 @@ def print_sweep_plan(results: list) -> None:
             continue
         print(heading)
         for item in items:
-            held = item.branch if item.branch is not None else "detached"
+            held = item.held
             if group == "clean":
                 line = f"  {SWEEP_VERBS[item.action]} {item.name} ({held})"
                 if item.reason not in ("merged", "detached, merged"):
@@ -777,7 +779,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     for item in results:
         if item.action in ("released", "folded"):
             folded += 1
-            line = f"{item.action}: {item.name} ({item.branch})"
+            line = f"{item.action}: {item.name} ({item.held})"
             if item.reason != "merged":
                 line += f": {item.reason}"  # a squash merge; the branch stays
             print(line)
@@ -785,8 +787,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             removed += 1
             print(f"removed: {item.name} ({item.reason})")
         elif item.action == "skipped":
-            held = item.branch if item.branch is not None else "detached"
-            note(f"skipped {item.name} ({held}): {item.reason}")
+            note(f"skipped {item.name} ({item.held}): {item.reason}")
         elif item.action == "kept" and (
             item.reason.startswith("detached HEAD, merged")
             or item.reason.startswith("nested in ")

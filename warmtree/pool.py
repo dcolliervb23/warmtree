@@ -16,7 +16,7 @@ import secrets
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -228,6 +228,15 @@ class Swept:
     branch: str | None
     action: str  # released | folded | removed | kept | skipped
     reason: str
+    taken_as: str | None = None  # the name a renamed slot was taken under
+
+    @property
+    def held(self) -> str:
+        """What the worktree holds, for printing: its branch, or detached."""
+        held = self.branch if self.branch is not None else "detached"
+        if self.taken_as is not None:
+            held += f", taken as {self.taken_as}"
+        return held
 
     @property
     def group(self) -> str:
@@ -722,35 +731,67 @@ class Pool:
                 stays = f"holds {', '.join(inner)}"
             if slot.state != "taken" or slot.branch is None:
                 continue
-            if slot.branch == base_branch:
-                results.append(Swept(slot.name, slot.branch, "kept", BASE_REASON))
+            # Agents often take a slot under a placeholder and start the real
+            # branch once they know what the work is. The recorded name then
+            # never merges, so judge the branch the slot has checked out --
+            # but only once the recorded branch is gone, and only if work
+            # was committed on the new one. Otherwise a different checkout
+            # means someone moved on to new work here.
+            branch = slot.branch
+            taken_as = None
+            head = self._renamed_to(slot)
+            if head is not None:
+                branch, taken_as = head, slot.branch
+
+            if branch == base_branch:
+                results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
                 continue
-            why = landed(slot.branch)
+            why = landed(branch)
             if why is None:
-                results.append(Swept(slot.name, slot.branch, "kept", "not merged"))
+                results.append(Swept(slot.name, branch, "kept", "not merged", taken_as))
                 continue
             if stays is not None:
                 # Releasing would hand the slot to new work with a tree
                 # still inside it; an adopted slot would even move it.
-                reason = f"{why}, but {stays}"
-                results.append(Swept(slot.name, slot.branch, "kept", reason))
+                results.append(
+                    Swept(slot.name, branch, "kept", f"{why}, but {stays}", taken_as)
+                )
                 continue
+            if taken_as is not None:
+                twin = _recorded_elsewhere(slots(), slot.name, branch)
+                if twin is not None:
+                    # Two slots recorded under one branch would make release
+                    # pick whichever comes first, perhaps the wrong one.
+                    results.append(
+                        Swept(
+                            slot.name,
+                            branch,
+                            "skipped",
+                            f"{why}, but {twin} is also taken for {branch}",
+                            taken_as,
+                        )
+                    )
+                    continue
             if dry_run:
-                refusal = self._release_refusal(slot)
+                refusal = self._release_refusal(replace(slot, branch=branch))
                 if refusal is None:
-                    results.append(Swept(slot.name, slot.branch, "released", why))
+                    results.append(Swept(slot.name, branch, "released", why, taken_as))
                 else:
-                    results.append(Swept(slot.name, slot.branch, "skipped", refusal))
+                    results.append(
+                        Swept(slot.name, branch, "skipped", refusal, taken_as)
+                    )
                 continue
             try:
+                if taken_as is not None:
+                    self._follow_rename(slot.name, taken_as, branch)
                 if why == "merged":
-                    self.release(slot.branch)
-                    self._certified_delete(slot.branch)
+                    self.release(branch)
+                    self._certified_delete(branch)
                 else:
-                    self.release(slot.branch, keep_branch=True)
-                results.append(Swept(slot.name, slot.branch, "released", why))
+                    self.release(branch, keep_branch=True)
+                results.append(Swept(slot.name, branch, "released", why, taken_as))
             except (PoolError, git.GitError) as exc:
-                results.append(Swept(slot.name, slot.branch, "skipped", str(exc)))
+                results.append(Swept(slot.name, branch, "skipped", str(exc), taken_as))
 
         known = {Path(s.path).resolve() for s in slots()}
         known.add(self.repo_root.resolve())
@@ -856,6 +897,50 @@ class Pool:
             reason = f"nested in {slot.name}, untouched since created"
             results.append(Swept(label, branch, "removed", reason))
         return results, stays
+
+    def _renamed_to(self, slot: Slot) -> str | None:
+        """The branch a taken slot now holds, if its recorded branch is gone.
+
+        None when the recorded branch still exists, HEAD is detached, or the
+        slot is no longer a working tree of this repository (release's own
+        refusal explains that one).
+        """
+        path = Path(slot.path)
+        if slot.branch is None or git.branch_exists(self.repo_root, slot.branch):
+            return None
+        if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+            return None
+        head = git.head_branch(path)
+        if head is None or head == slot.branch:
+            return None
+        return head if git.committed_on(self.repo_root, head) else None
+
+    def _follow_rename(self, name: str, old: str, new: str) -> None:
+        """Record that slot `name`, taken as `old`, now holds branch `new`.
+
+        Sweep calls this just before releasing a slot whose branch was
+        renamed, so release finds the slot under the branch it really has.
+        Everything sweep checked is checked again under the lock, in case the
+        slot changed since.
+        """
+        with self.locked():
+            slots = self.load_state()
+            slot = _find_taken(slots, old)
+            if slot.name != name:
+                raise PoolError(f"{name} is no longer taken as {old}")
+            twin = _recorded_elsewhere(slots, name, new)
+            if twin is not None:
+                raise PoolError(f"{twin} is also taken for {new}")
+            if self._renamed_to(slot) != new:
+                raise PoolError(f"{name} no longer has {new} checked out")
+            # Re-key only a slot release will take: a refused release must
+            # leave the name its session addresses it by.
+            refusal = self._release_refusal(replace(slot, branch=new))
+            if refusal is not None:
+                raise PoolError(refusal)
+            slot.branch = new
+            self.save_state(slots)
+            self.log(f"{name} was taken as {old}; recorded as {new}")
 
     def _certified_delete(self, branch: str) -> None:
         """Remove a branch sweep has already certified as merged.
@@ -1367,6 +1452,14 @@ def _find(slots: list[Slot], name: str) -> Slot:
         if slot.name == name:
             return slot
     raise PoolError(f"{name} is no longer in the pool")
+
+
+def _recorded_elsewhere(slots: list[Slot], name: str, branch: str) -> str | None:
+    """Another taken slot recorded under `branch`, by name, or None."""
+    for slot in slots:
+        if slot.name != name and slot.state == "taken" and slot.branch == branch:
+            return slot.name
+    return None
 
 
 def _find_taken(slots: list[Slot], branch: str) -> Slot:
