@@ -48,7 +48,9 @@ def allow_hooks(allowed: bool) -> None:
     _hooks_allowed = allowed
 
 
-def run(args: list[str], cwd: Path, stdin: str | None = None) -> str:
+def run(
+    args: list[str], cwd: Path, stdin: str | None = None, *, strip: bool = True
+) -> str:
     """Run `git <args>` in cwd and return stripped stdout."""
     prefix = [] if _hooks_allowed else ["-c", f"core.hooksPath={_no_hooks_path()}"]
     result = subprocess.run(
@@ -65,7 +67,7 @@ def run(args: list[str], cwd: Path, stdin: str | None = None) -> str:
         if not message:
             message = f"git {' '.join(args)} exited with code {result.returncode}"
         raise GitError(message)
-    return result.stdout.strip()
+    return result.stdout.strip() if strip else result.stdout
 
 
 def repo_root(start: Path) -> Path:
@@ -250,6 +252,15 @@ def is_dirty(path: Path) -> bool:
     """
     return bool(
         run(["--no-optional-locks", "status", "--porcelain", *_SHOW_ALL], cwd=path)
+    )
+
+
+def uncommitted_files(path: Path) -> str:
+    """Porcelain status with every untracked file, preserving status columns."""
+    return run(
+        ["status", "--porcelain=v1", "--untracked-files=all"],
+        cwd=path,
+        strip=False,
     )
 
 
@@ -490,7 +501,38 @@ def fetch(repo: Path) -> None:
     """
     remotes = run(["remote"], cwd=repo).splitlines()
     if "origin" in remotes:
-        run(["fetch", "--quiet", "origin"], cwd=repo)
+        # --prune drops remote branches deleted upstream, which is how
+        # upstream_gone learns that a pull request's branch went away.
+        run(["fetch", "--quiet", "--prune", "origin"], cwd=repo)
+
+
+def upstream_gone(repo: Path, branch: str) -> bool:
+    """Whether the branch tracks a remote branch that no longer exists.
+
+    Hosts delete a pull request's branch when it merges, so this is the
+    signal that survives squash merges the patch match cannot see.
+    """
+    track = run(
+        ["for-each-ref", "--format=%(upstream:track)", f"refs/heads/{branch}"],
+        cwd=repo,
+    )
+    return track == "[gone]"
+
+
+def never_moved(repo: Path, branch: str) -> bool:
+    """Whether the branch still points where it was created, per its reflog.
+
+    A branch just made for new work sits on a base commit, so it looks
+    merged until its first commit. Renames keep the same commit and do not
+    count as movement. Without a reflog there is no telling, so False.
+    """
+    try:
+        commits = run(
+            ["reflog", "show", "--format=%H", f"refs/heads/{branch}"], cwd=repo
+        ).split()
+    except GitError:
+        return False
+    return len(set(commits)) == 1
 
 
 def checkout_tracking_branch(path: Path, branch: str) -> None:

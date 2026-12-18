@@ -367,20 +367,39 @@ class Pool:
                 slots = self.load_state()
                 if _waiting(slots) >= self.config.size:
                     return created
+                if (
+                    self.config.max_slots is not None
+                    and len(slots) >= self.config.max_slots
+                ):
+                    return created
                 name = _next_name(slots)
                 path = self.dir / name
-                git.worktree_add_detached(self.repo_root, path, self.base())
                 slot = Slot(
                     name=name,
                     path=str(path),
                     state="warming",
                     created=_now(),
-                    parked=git.rev_parse(path, "HEAD"),
+                    lease_pid=os.getpid(),
+                    lease_since=_now(),
                 )
                 slots.append(slot)
                 self.save_state(slots)
-            # Warming can take minutes. The lock is released so take() and
-            # status() keep working while it runs.
+            # Checkout and warming can take minutes. The lock is released
+            # so take() and status() keep working while they run.
+            try:
+                git.worktree_add_detached(self.repo_root, path, self.base())
+                parked = git.rev_parse(path, "HEAD")
+            except BaseException:
+                with self.locked():
+                    slots = self.load_state()
+                    try:
+                        slots.remove(_find(slots, name))
+                    except PoolError:
+                        pass
+                    else:
+                        self.save_state(slots)
+                raise
+            slot = self._update_slot(name, parked=parked)
             created.append(self._warm(slot, run=True))
 
     def take(
@@ -484,6 +503,11 @@ class Pool:
                 _checkout(self.repo_root, Path(slot.path), branch, from_ref, self.log)
                 cold = False
             else:
+                if (
+                    self.config.max_slots is not None
+                    and len(slots) >= self.config.max_slots
+                ):
+                    raise PoolError("pool has reached max_slots")
                 name = _next_name(slots)
                 path = self.dir / name
                 if (
@@ -513,7 +537,12 @@ class Pool:
             return slot, cold
 
     def release(
-        self, branch: str, keep_branch: bool = False, force: bool = False
+        self,
+        branch: str,
+        keep_branch: bool = False,
+        force: bool = False,
+        *,
+        confirm_discard: Callable[[Path, str, str], bool] | None = None,
     ) -> tuple[Slot, bool]:
         """Return the slot holding `branch` to the pool.
 
@@ -526,16 +555,35 @@ class Pool:
         out from under it. The lease is the session that took the slot, so
         releasing from that same session always passes, and a lease whose
         process is gone is stale and ignored.
+
+        confirm_discard may approve discarding a dirty tree, but never
+        overrides another refusal such as a live session's lease.
         """
         with self.locked():
             slots = self.load_state()
             slot = _find_taken(slots, branch)
-            path = Path(slot.path)
-            refusal = self._release_refusal(slot, force)
+            original = replace(slot)
+            # Claim the slot while the slow git work runs without the lock.
+            # Warming keeps take and refresh away; if this process dies, the
+            # next refresh recovers the slot the same as a dead warm.
+            slot.state = "warming"
+            slot.branch = None
+            slot.lease_pid = os.getpid()
+            slot.lease_since = _now()
+            self.save_state(slots)
+        path = Path(original.path)
+        try:
+            refusal = self._release_refusal(
+                original, force, ignore_dirty=confirm_discard is not None
+            )
             if refusal is not None:
                 raise PoolError(refusal)
+            if confirm_discard is not None and not force and git.is_dirty(path):
+                changes = git.uncommitted_files(path)
+                if not confirm_discard(path, branch, changes):
+                    raise PoolError("uncommitted changes kept; discard declined")
             git.reset_to_detached(path, self.base())
-            slot.parked = git.rev_parse(path, "HEAD")
+            parked = git.rev_parse(path, "HEAD")
             branch_deleted = False
             # The base branch is never deleted, merged or not: a hand
             # checkout of base in a waiting slot is marked taken on it,
@@ -545,7 +593,8 @@ class Pool:
             # An adopted slot graduates into the pool directory now, not at
             # adoption: with the branch done, the tree reset, and the lease
             # surrendered, nothing legitimate is watching the old path.
-            home = self.dir / slot.name
+            home = self.dir / original.name
+            new_path = original.path
             if path.resolve() != home.resolve():
                 try:
                     # git worktree move into an existing directory NESTS the
@@ -554,21 +603,49 @@ class Pool:
                         raise git.GitError(f"{home} already exists")
                     self.dir.mkdir(parents=True, exist_ok=True)
                     git.worktree_move(self.repo_root, path, home)
-                    slot.path = str(home)
-                    self.log(f"{slot.name} moved into the pool at {home}")
+                    new_path = str(home)
+                    self.log(f"{original.name} moved into the pool at {home}")
                 except git.GitError as exc:
                     # Still a working slot at its old address; doctor and
                     # status show where it lives.
-                    self.log(f"{slot.name} stays at {path}: the move failed ({exc})")
-            slot.state = "ready"
-            slot.branch = None
-            slot.lease_pid = None
-            slot.lease_since = None
-            slot.released = _now()
-            self.save_state(slots)
-            return slot, branch_deleted
+                    self.log(
+                        f"{original.name} stays at {path}: the move failed ({exc})"
+                    )
+            with self.locked():
+                slots = self.load_state()
+                current = _find(slots, original.name)
+                current.path = new_path
+                current.parked = parked
+                current.state = "ready"
+                current.branch = None
+                current.lease_pid = None
+                current.lease_since = None
+                current.released = _now()
+                self.save_state(slots)
+                return current, branch_deleted
+        except BaseException:
+            with self.locked():
+                slots = self.load_state()
+                try:
+                    current = _find(slots, original.name)
+                except PoolError:
+                    pass
+                else:
+                    if (
+                        current.state == "warming"
+                        and current.lease_pid == os.getpid()
+                    ):
+                        current.state = original.state
+                        current.branch = original.branch
+                        current.path = original.path
+                        current.lease_pid = original.lease_pid
+                        current.lease_since = original.lease_since
+                        self.save_state(slots)
+            raise
 
-    def _release_refusal(self, slot: Slot, force: bool = False) -> str | None:
+    def _release_refusal(
+        self, slot: Slot, force: bool = False, *, ignore_dirty: bool = False
+    ) -> str | None:
         """Why release would refuse this taken slot, or None.
 
         Shared by release and sweep's dry run, so a dry run predicts exactly
@@ -614,7 +691,7 @@ class Pool:
                 f"{slot.name} has a {operation} in progress; finish or abort "
                 "it, or use --force"
             )
-        if not force and git.is_dirty(path):
+        if not force and not ignore_dirty and git.is_dirty(path):
             return (
                 f"{slot.name} has uncommitted changes; commit or stash them, "
                 "or use --force to discard them"
@@ -631,21 +708,28 @@ class Pool:
         adoption records it, nothing more. Adoption assumes the tree is
         warm: its lockfile hashes are recorded as the warm state.
         """
+        source = path.resolve()
+        if source == self.repo_root.resolve():
+            raise PoolError("cannot adopt the main worktree")
+        for slot in self.status():
+            if Path(slot.path).resolve() == source:
+                raise PoolError(f"{source} is already {slot.name}")
+        if not git.owns_worktree(self.repo_root, source):
+            raise PoolError(f"{source} is not a worktree of this repository")
+        branch = git.head_branch(source)
+        if branch is None:
+            raise PoolError(f"{source} has a detached HEAD; check out a branch first")
+        lockfiles = warm.hash_lockfiles(source, self.config.lockfiles)
         with self.locked():
             slots = self.load_state()
-            source = path.resolve()
-            if source == self.repo_root.resolve():
-                raise PoolError("cannot adopt the main worktree")
             for slot in slots:
                 if Path(slot.path).resolve() == source:
                     raise PoolError(f"{source} is already {slot.name}")
-            if not git.owns_worktree(self.repo_root, source):
-                raise PoolError(f"{source} is not a worktree of this repository")
-            branch = git.head_branch(source)
-            if branch is None:
-                raise PoolError(
-                    f"{source} has a detached HEAD; check out a branch first"
-                )
+            if (
+                self.config.max_slots is not None
+                and len(slots) >= self.config.max_slots
+            ):
+                raise PoolError("pool has reached max_slots")
             name = _next_name(slots)
             slot = Slot(
                 name=name,
@@ -654,7 +738,7 @@ class Pool:
                 branch=branch,
                 created=_now(),
                 warmed=_now(),
-                lockfiles=warm.hash_lockfiles(source, self.config.lockfiles),
+                lockfiles=lockfiles,
                 lease_pid=os.getppid(),
                 lease_since=_now(),
             )
@@ -663,7 +747,14 @@ class Pool:
             return slot
 
     def sweep(
-        self, fetch: bool = False, detached: bool = False, dry_run: bool = False
+        self,
+        fetch: bool = False,
+        detached: bool = False,
+        dry_run: bool = False,
+        *,
+        older_than: str | None = None,
+        confirm_discard: Callable[[Path, str, str], bool] | None = None,
+        keep_fresh: bool = False,
     ) -> list["Swept"]:
         """Fold finished work back into the pool.
 
@@ -674,11 +765,17 @@ class Pool:
         trees, unmerged branches, slots other live sessions hold, and
         anything that is not ours are skipped with a reason. A taken slot
         whose branch landed through a squash merge (its whole change is one
-        commit on base) is released too, and its branch kept; hand-made
-        worktrees still need git's merged certificate. A hand-made worktree
-        parked on a detached HEAD that is an ancestor of base is reported
-        with a hint; with detached=True the clean ones are removed
-        outright — there is no branch to lose.
+        commit on base) or whose upstream branch was deleted is released
+        too, and its branch kept; hand-made worktrees still need git's
+        merged certificate. A hand-made worktree parked on a detached HEAD
+        that is an ancestor of base is reported with a hint; with
+        detached=True the clean ones are removed outright — there is no
+        branch to lose.
+
+        older_than also releases clean taken slots whose lease is at least
+        that old, keeping unmerged branches. confirm_discard may approve
+        discarding a dirty tree. keep_fresh keeps branches with no commits
+        yet, which otherwise count as merged because they sit on base.
 
         With dry_run=True nothing in the pool or any worktree changes (fetch
         still updates origin's refs); the results say what a real sweep
@@ -692,13 +789,32 @@ class Pool:
             base_ref = remote_ref
         results: list[Swept] = []
         base_branch = self.base()
+        window = config_interval(older_than, "older_than") if older_than else 0
+        cutoff = datetime.now(UTC).timestamp() - window
+        approved: dict[Path, str] = {}
+
+        def confirm(path: Path, branch: str, changes: str) -> bool:
+            if approved.get(path) == changes:
+                return True
+            if confirm_discard is not None and confirm_discard(path, branch, changes):
+                approved[path] = changes
+                return True
+            return False
+
+        def fresh(branch: str) -> bool:
+            return keep_fresh and git.never_moved(self.repo_root, branch)
 
         def merged(branch: str) -> bool:
-            return git.is_ancestor(self.repo_root, branch, base_ref)
+            return not fresh(branch) and git.is_ancestor(
+                self.repo_root, branch, base_ref
+            )
 
         def landed(branch: str) -> str | None:
             """Why a slot's branch is done, or None. Squash-landed branches
-            are kept: their own commits are not on base."""
+            and ones whose upstream vanished are kept: their own commits are
+            not on base."""
+            if fresh(branch):
+                return None
             if merged(branch):
                 return "merged"
             try:
@@ -709,7 +825,12 @@ class Pool:
                 return None
             if sha is not None:
                 return f"squash-merged as {sha}; branch kept"
+            if git.upstream_gone(self.repo_root, branch):
+                return "upstream gone; branch kept"
             return None
+
+        def not_merged(branch: str) -> str:
+            return "no commits yet" if fresh(branch) else "not merged"
 
         def slots() -> list[Slot]:
             # status() takes the pool lock, which creates the pool directory;
@@ -753,8 +874,17 @@ class Pool:
                 results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
                 continue
             why = landed(branch)
+            old = bool(
+                window
+                and slot.lease_since
+                and datetime.fromisoformat(slot.lease_since).timestamp() <= cutoff
+            )
+            if why is None and old:
+                why = "expired"
             if why is None:
-                results.append(Swept(slot.name, branch, "kept", "not merged", taken_as))
+                results.append(
+                    Swept(slot.name, branch, "kept", not_merged(branch), taken_as)
+                )
                 continue
             if stays is not None:
                 # Releasing would hand the slot to new work with a tree
@@ -791,10 +921,17 @@ class Pool:
                 if taken_as is not None:
                     self._follow_rename(slot.name, taken_as, branch)
                 if why == "merged":
-                    self.release(branch)
+                    self.release(
+                        branch,
+                        confirm_discard=confirm if confirm_discard else None,
+                    )
                     self._certified_delete(branch)
                 else:
-                    self.release(branch, keep_branch=True)
+                    self.release(
+                        branch,
+                        keep_branch=True,
+                        confirm_discard=confirm if confirm_discard else None,
+                    )
                 results.append(Swept(slot.name, branch, "released", why, taken_as))
             except (PoolError, git.GitError) as exc:
                 results.append(Swept(slot.name, branch, "skipped", str(exc), taken_as))
@@ -852,17 +989,27 @@ class Pool:
                 results.append(Swept(label, branch, "kept", BASE_REASON))
                 continue
             if not merged(branch):
-                results.append(Swept(label, branch, "kept", "not merged"))
+                results.append(Swept(label, branch, "kept", not_merged(branch)))
                 continue
             if git.is_dirty(path):
-                results.append(Swept(label, branch, "skipped", "uncommitted changes"))
-                continue
+                if (
+                    dry_run
+                    or confirm_discard is None
+                    or not confirm(path, branch, git.uncommitted_files(path))
+                ):
+                    results.append(
+                        Swept(label, branch, "skipped", "uncommitted changes")
+                    )
+                    continue
             if dry_run:
                 results.append(Swept(label, branch, "folded", "merged"))
                 continue
             try:
                 self.adopt(path)
-                self.release(branch)
+                self.release(
+                    branch,
+                    confirm_discard=confirm if confirm_discard else None,
+                )
                 self._certified_delete(branch)
                 results.append(Swept(label, branch, "folded", "merged"))
             except (PoolError, git.GitError) as exc:
@@ -937,13 +1084,22 @@ class Pool:
             twin = _recorded_elsewhere(slots, name, new)
             if twin is not None:
                 raise PoolError(f"{twin} is also taken for {new}")
-            if self._renamed_to(slot) != new:
-                raise PoolError(f"{name} no longer has {new} checked out")
-            # Re-key only a slot release will take: a refused release must
-            # leave the name its session addresses it by.
-            refusal = self._release_refusal(replace(slot, branch=new))
-            if refusal is not None:
-                raise PoolError(refusal)
+            snapshot = replace(slot)
+        if self._renamed_to(snapshot) != new:
+            raise PoolError(f"{name} no longer has {new} checked out")
+        # Re-key only a slot release will take: a refused release must leave
+        # the name its session addresses it by.
+        refusal = self._release_refusal(replace(snapshot, branch=new))
+        if refusal is not None:
+            raise PoolError(refusal)
+        with self.locked():
+            slots = self.load_state()
+            slot = _find_taken(slots, old)
+            if slot.name != name:
+                raise PoolError(f"{name} is no longer taken as {old}")
+            twin = _recorded_elsewhere(slots, name, new)
+            if twin is not None:
+                raise PoolError(f"{twin} is also taken for {new}")
             slot.branch = new
             self.save_state(slots)
             self.log(f"{name} was taken as {old}; recorded as {new}")
@@ -990,48 +1146,95 @@ class Pool:
                 ".warmtree.toml to the branch slots should park on"
             )
 
+        if self.config.auto_sweep:
+            self._auto_sweep()
+
         # Shrink first: a surplus slot due for trimming must not have its
         # lockfiles re-warmed moments before deletion, and a warm failure
         # below must not cancel reclamation. Slots recovered from stale in
         # this pass get their shrink consideration on the next one.
         self._shrink()
         with self.locked():
-            candidates = [s.name for s in self.load_state() if s.state in REFRESHABLE]
+            candidates = [s.name for s in self.load_state() if _refreshable(s)]
 
         results = []
         for name in candidates:
             with self.locked():
                 slots = self.load_state()
                 slot = _find(slots, name)
-                if slot.state not in REFRESHABLE:
+                if not _refreshable(slot):
                     continue  # taken since we looked
                 if not Path(slot.path).is_dir():
                     self.log(
                         f"{slot.name} folder is missing; skipped (run warmtree doctor)"
                     )
                     continue
-                if self._leave_alone(slot):
-                    self.save_state(slots)
-                    continue
-                base_commit = git.rev_parse(self.repo_root, base_ref)
-                was_stale = slot.state == "stale"
+                original = replace(slot)
+                if slot.state == "warming":
+                    self.log(
+                        f"{name}: the warm by process {slot.lease_pid} died "
+                        "part way; warming it again"
+                    )
+                # A slot whose warm died part way may be half installed, so
+                # it is re-warmed like a stale one.
+                was_stale = slot.state != "ready"
                 slot.state = "warming"
+                slot.lease_pid = os.getpid()
+                slot.lease_since = _now()
                 self.save_state(slots)
 
             path = Path(slot.path)
+            leave, head, message = self._waiting_verdict(slot, label=original.state)
+            if leave:
+                applied = False
+                with self.locked():
+                    slots = self.load_state()
+                    try:
+                        current = _find(slots, name)
+                    except PoolError:
+                        current = None
+                    if (
+                        current is not None
+                        and current.state == "warming"
+                        and current.lease_pid == os.getpid()
+                    ):
+                        if head is not None:
+                            current.state = "taken"
+                            current.branch = head
+                            current.lease_pid = original.lease_pid
+                            current.lease_since = original.lease_since
+                        else:
+                            current.state = original.state
+                            current.branch = original.branch
+                            current.parked = original.parked
+                            current.lease_pid = original.lease_pid
+                            current.lease_since = original.lease_since
+                        self.save_state(slots)
+                        applied = True
+                if applied and message is not None:
+                    self.log(message)
+                continue
+
+            # Whatever stops this slot's refresh must not leave it warming:
+            # nothing would ever finish it. A git failure is reported with
+            # the warm failures and the rest of the pool is still refreshed.
             try:
+                base_commit = git.rev_parse(self.repo_root, base_ref)
                 moved = git.rev_parse(path, "HEAD") != base_commit
                 git.reset_to_detached(path, base_commit)
+                slot = self._update_slot(slot.name, parked=base_commit)
+                lockfiles_changed = (
+                    warm.hash_lockfiles(path, self.config.lockfiles) != slot.lockfiles
+                )
             except git.GitError as error:
-                # Left warming, nothing would ever finish the slot. Stale is
-                # the state the next refresh knows how to recover.
-                slot = self._update_slot(slot.name, state="stale")
+                slot = self._update_slot(
+                    slot.name, state="stale", lease_pid=None, lease_since=None
+                )
                 results.append(Refreshed(slot, False, False, error=str(error)))
                 continue
-            slot = self._update_slot(slot.name, parked=base_commit)
-            lockfiles_changed = (
-                warm.hash_lockfiles(path, self.config.lockfiles) != slot.lockfiles
-            )
+            except BaseException:
+                self._mark_stale(name)
+                raise
             rewarm = was_stale or lockfiles_changed
             try:
                 slot = self._warm(slot, run=rewarm)
@@ -1049,6 +1252,27 @@ class Pool:
             self.dir.mkdir(parents=True, exist_ok=True)
             (self.dir / REFRESH_STAMP).touch()
         return results
+
+    def _auto_sweep(self) -> None:
+        """Sweep as part of refresh, so finished work rejoins the pool.
+
+        It runs before the slots are refreshed, so a slot released here is
+        brought up to date in the same pass. The fetch, if any, has already
+        happened. A sweep that fails is reported and the refresh goes on.
+        """
+        try:
+            # A fresh branch is most likely an agent that took its slot
+            # moments ago; with nobody watching, never take it back.
+            results = self.sweep(keep_fresh=True)
+        except (PoolError, git.GitError) as exc:
+            self.log(f"auto sweep failed: {exc}")
+            return
+        for item in results:
+            if item.action in ("released", "folded"):
+                self.log(
+                    f"auto sweep {item.action} {item.name} "
+                    f"({item.held}): {item.reason}"
+                )
 
     def _shrink(self) -> None:
         """Trim surplus ready slots that idled past `shrink_after`.
@@ -1068,7 +1292,11 @@ class Pool:
             slots = self.load_state()
             if sum(slot.state == "ready" for slot in slots) <= self.config.size:
                 return
-            kept = self._leave_alone_all(slots)
+            waiting = [slot for slot in slots if slot.state in REFRESHABLE]
+        kept, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            changed = self._apply_hijacks(slots, hijacks)
             # The floor guards READY slots specifically: warming and stale
             # slots may never make it back, so they earn no credit toward
             # size, or trimming could leave fewer ready than configured.
@@ -1079,91 +1307,161 @@ class Pool:
             ]
             removable = [slot for slot in all_ready if self._at_home(slot)]
             surplus = len(all_ready) - self.config.size
-            if surplus <= 0:
+            targets: list[Slot] = []
+            if surplus > 0:
+                # The idle clock is released, or created for a slot never
+                # taken. warmed is deliberately not consulted: a rewarm after
+                # a lockfile change would reset the clock of an unused slot.
+                idle_first = sorted(removable, key=lambda s: s.released or s.created)
+                for slot in idle_first:
+                    if len(targets) >= surplus:
+                        break
+                    stamp = slot.released or slot.created
+                    if datetime.fromisoformat(stamp).timestamp() > cutoff:
+                        break  # everything after this is younger still
+                    targets.append(slot)
+            if not targets:
+                if changed:
+                    self.save_state(slots)
                 return
-            # The idle clock is released, or created for a slot never
-            # taken. warmed is deliberately not consulted: a rewarm after
-            # a lockfile change would reset the clock of an unused slot.
-            idle_first = sorted(removable, key=lambda s: s.released or s.created)
-            trimmed = 0
-            for slot in idle_first:
-                if trimmed >= surplus:
-                    break
-                stamp = slot.released or slot.created
-                if datetime.fromisoformat(stamp).timestamp() > cutoff:
-                    break  # everything after this is younger still
-                git.worktree_remove(self.repo_root, Path(slot.path))
-                slots.remove(slot)
-                # Persist immediately: a failure removing the next slot
-                # must not leave state listing this already-deleted one.
-                self.save_state(slots)
-                trimmed += 1
-                self.log(
-                    f"trimmed {slot.name}: unused since {stamp}, "
-                    f"pool heading back to {self.config.size} ready"
-                )
+            gone = {slot.name for slot in targets}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        stamps = {slot.name: slot.released or slot.created for slot in targets}
+        self._delete_worktrees(
+            targets,
+            on_removed=lambda slot: self.log(
+                f"trimmed {slot.name}: unused since {stamps[slot.name]}, "
+                f"pool heading back to {self.config.size} ready"
+            ),
+        )
 
-    def _leave_alone(self, slot: Slot) -> bool:
-        """Whether a waiting slot holds something a reset or delete would lose.
+    def _delete_worktrees(
+        self,
+        targets: list[Slot],
+        on_removed: Callable[[Slot], None] | None = None,
+    ) -> None:
+        """Delete worktrees the caller already dropped from state.
 
-        A branch checked out by hand in a parked slot means someone is
-        working there: the slot is marked taken on that branch, as `take`
-        does, so release can recycle it later. A paused rebase or bisect,
-        or commits on the detached HEAD, keep the slot as it is. A folder
-        that is no longer our worktree belongs to someone else, and git run
-        inside it can act on whatever repository contains it: it is left
-        for doctor to report. A missing folder has nothing to lose. The
-        caller holds the lock and saves state.
+        Runs with the lock released: a warm slot can carry a whole
+        dependency tree, and removing it takes far too long to hold the
+        pool lock. If git fails part way, slots not yet deleted go back
+        into state so doctor still sees them.
         """
+        deleted: set[str] = set()
+        try:
+            for slot in targets:
+                git.worktree_remove(self.repo_root, Path(slot.path))
+                deleted.add(slot.name)
+                if on_removed is not None:
+                    on_removed(slot)
+        except BaseException:
+            restore = [slot for slot in targets if slot.name not in deleted]
+            if restore:
+                with self.locked():
+                    slots = self.load_state()
+                    known = {slot.name for slot in slots}
+                    slots.extend(slot for slot in restore if slot.name not in known)
+                    self.save_state(slots)
+            raise
+
+    def _waiting_verdict(
+        self, slot: Slot, label: str | None = None
+    ) -> tuple[bool, str | None, str | None]:
+        """Inspect a waiting slot without holding the lock.
+
+        Returns (leave_alone, checked_out_branch, log_message). A branch
+        checked out by hand means someone is working there: the slot is
+        marked taken on that branch, as `take` does, so release can recycle
+        it later. A paused rebase or bisect, or commits on the detached
+        HEAD, keep the slot as it is. A folder that is no longer our
+        worktree belongs to someone else, and git run inside it can act on
+        whatever repository contains it: it is left for doctor to report. A
+        missing folder has nothing to lose.
+        """
+        state = slot.state if label is None else label
         path = Path(slot.path)
         if not path.is_dir():
-            return False
+            return False, None, None
         if not git.owns_worktree(self.repo_root, path):
-            self.log(
+            return (
+                True,
+                None,
                 f"{slot.name} is not a working tree of this repository; "
-                "left alone (see warmtree doctor)"
+                "left alone (see warmtree doctor)",
             )
-            return True
         head = git.head_branch(path)
         if head is not None:
-            self.log(
-                f"{slot.name} was marked {slot.state} but has {head} checked "
-                "out; marked taken instead"
+            return (
+                True,
+                head,
+                f"{slot.name} was marked {state} but has {head} checked "
+                "out; marked taken instead",
             )
-            slot.state = "taken"
-            slot.branch = head
-            return True
         # A detached HEAD is the parked state, but two things on one are
         # certainly someone's work: a paused operation (a rebase or bisect
         # detaches HEAD) and commits made there that no branch holds.
         operation = git.operation_in_progress(path)
         if operation is not None:
-            self.log(f"{slot.name} has a {operation} in progress; left alone")
-            return True
+            return True, None, f"{slot.name} has a {operation} in progress; left alone"
         if git.head_has_unsaved_commits(path, slot.parked):
-            self.log(
+            return (
+                True,
+                None,
                 f"{slot.name} has commits on its detached HEAD that no branch "
-                "holds; left alone"
+                "holds; left alone",
             )
-            return True
-        return False
+        return False, None, None
 
-    def _leave_alone_all(self, slots: list[Slot]) -> set[str]:
-        """Check every waiting slot, save what changed, name the ones kept.
+    def _leave_alone(self, slot: Slot) -> bool:
+        """Check a waiting slot while holding the lock, and mark a hijack.
 
-        A slot just marked taken is no longer waiting, so it is not named.
+        Used by `take`, which already holds the claim lock. The caller saves
+        state.
         """
-        kept = set()
+        leave, head, message = self._waiting_verdict(slot)
+        if leave:
+            if head is not None:
+                slot.state = "taken"
+                slot.branch = head
+            if message is not None:
+                self.log(message)
+        return leave
+
+    def _inspect_waiting(
+        self, slots: list[Slot]
+    ) -> tuple[set[str], dict[str, str]]:
+        """Check waiting slots outside the lock.
+
+        Returns the kept non-taken slot names and hijacked name-to-branch
+        pairs, logging what it found. Callers apply the hijacks under the
+        lock before saving state.
+        """
+        kept: set[str] = set()
+        hijacks: dict[str, str] = {}
+        for slot in slots:
+            if slot.state not in REFRESHABLE:
+                continue
+            leave, head, message = self._waiting_verdict(slot)
+            if not leave:
+                continue
+            if head is not None:
+                hijacks[slot.name] = head
+            else:
+                kept.add(slot.name)
+            if message is not None:
+                self.log(message)
+        return kept, hijacks
+
+    def _apply_hijacks(self, slots: list[Slot], hijacks: dict[str, str]) -> bool:
+        """Mark slots that turned out to have a branch checked out as taken."""
         changed = False
         for slot in slots:
-            if slot.state in REFRESHABLE and self._leave_alone(slot):
-                if slot.state == "taken":
-                    changed = True
-                else:
-                    kept.add(slot.name)
-        if changed:
-            self.save_state(slots)
-        return kept
+            head = hijacks.get(slot.name)
+            if head is not None and slot.state in REFRESHABLE:
+                slot.state = "taken"
+                slot.branch = head
+                changed = True
+        return changed
 
     def _at_home(self, slot: Slot) -> bool:
         """Whether the slot's folder lives in the pool directory."""
@@ -1179,7 +1477,11 @@ class Pool:
         """
         with self.locked():
             slots = self.load_state()
-            kept = self._leave_alone_all(slots)
+            waiting = [slot for slot in slots if slot.state in REFRESHABLE]
+        kept, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            changed = self._apply_hijacks(slots, hijacks)
             surplus = _waiting(slots) - len(kept) - self.config.size
             candidates = sorted(
                 (
@@ -1193,11 +1495,14 @@ class Pool:
                 reverse=True,
             )
             removed = candidates[: max(surplus, 0)]
-            for slot in removed:
-                git.worktree_remove(self.repo_root, Path(slot.path))
-                slots.remove(slot)
-            self.save_state(slots)
-            return removed
+            if not removed:
+                if changed:
+                    self.save_state(slots)
+                return removed
+            gone = {slot.name for slot in removed}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        self._delete_worktrees(removed)
+        return removed
 
     def remove(
         self,
@@ -1216,16 +1521,24 @@ class Pool:
                 missing = wanted - {slot.name for slot in targets}
                 if missing:
                     raise PoolError(f"no such slot: {', '.join(sorted(missing))}")
-            held = [
+            target_names = {slot.name for slot in targets}
+            waiting = [
                 slot
                 for slot in targets
-                if slot.state in REFRESHABLE
-                and Path(slot.path).is_dir()
-                and self._leave_alone(slot)
+                if slot.state in REFRESHABLE and Path(slot.path).is_dir()
             ]
-            if held:
+        kept_names, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            targets = [slot for slot in slots if slot.name in target_names]
+            changed = self._apply_hijacks(slots, hijacks)
+            if changed:
                 self.save_state(slots)  # keep what was learned, even on refusal
-            kept = [slot.name for slot in held if slot.state != "taken"]
+            kept = [
+                slot.name
+                for slot in targets
+                if slot.name in kept_names and slot.state in REFRESHABLE
+            ]
             if kept and not force:
                 raise PoolError(
                     f"{', '.join(kept)} holds work that removing would "
@@ -1253,10 +1566,10 @@ class Pool:
                     f"{', '.join(away)} lives outside the pool directory; "
                     "deleting it would remove your own folder, use --force"
                 )
-            for slot in targets:
-                git.worktree_remove(self.repo_root, Path(slot.path))
-            self.save_state([slot for slot in slots if slot not in targets])
-            return targets
+            gone = {slot.name for slot in targets}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        self._delete_worktrees(targets)
+        return targets
 
     def doctor(self, fix: bool = False) -> list[Finding]:
         """Compare state.json against git and the filesystem, report drift.
@@ -1281,8 +1594,9 @@ class Pool:
                 if not path.is_dir():
                     # A warming slot belongs to a live fill or refresh in
                     # another process; dropping its entry here would make
-                    # that worker fail when it writes its result.
-                    if slot.state == "warming":
+                    # that worker fail when it writes its result. One whose
+                    # process is gone has no worker, and is handled below.
+                    if slot.state == "warming" and not _orphaned(slot):
                         kept.append(slot)
                         findings.append(
                             Finding(
@@ -1323,7 +1637,25 @@ class Pool:
                             "worktree may recover it",
                         )
                     )
-                if slot.state == "warming":
+                if _orphaned(slot):
+                    # Its warm can never finish. Stale is the state refresh
+                    # already knows how to recover: it re-warms the slot.
+                    if fix:
+                        slot.state = "stale"
+                        slot.lease_pid = None
+                        slot.lease_since = None
+                        changed = True
+                    findings.append(
+                        Finding(
+                            slot.name,
+                            "marked warming, but the process warming it is gone",
+                            fixed=fix,
+                            hint=""
+                            if fix
+                            else "--fix marks it stale for refresh to re-warm",
+                        )
+                    )
+                elif slot.state == "warming":
                     findings.append(
                         Finding(
                             slot.name,
@@ -1398,6 +1730,9 @@ class Pool:
         and the error propagates so the caller can report it.
         """
         path = Path(slot.path)
+        # Any failure, not just a failed command, marks the slot stale: an
+        # interrupt or a closed output stream would otherwise leave it
+        # warming with no process left to finish it.
         try:
             copied = warm.copy_files(
                 self.repo_root, path, self.config.copy, slot.number, self.config.env
@@ -1411,14 +1746,23 @@ class Pool:
                     slot.number,
                     log=lambda message: self.log(f"{slot.name}: {message}"),
                 )
-        except warm.WarmError:
-            self._update_slot(slot.name, state="stale")
+            hashes = warm.hash_lockfiles(path, self.config.lockfiles)
+        except BaseException:
+            self._mark_stale(slot.name)
             raise
-        hashes = warm.hash_lockfiles(path, self.config.lockfiles)
         warmed = _now() if run else slot.warmed
         return self._update_slot(
-            slot.name, state="ready", warmed=warmed, lockfiles=hashes
+            slot.name,
+            state="ready",
+            warmed=warmed,
+            lockfiles=hashes,
+            lease_pid=None,
+            lease_since=None,
         )
+
+    def _mark_stale(self, name: str) -> None:
+        """End a warm that did not finish; the next refresh tries it again."""
+        self._update_slot(name, state="stale", lease_pid=None, lease_since=None)
 
 
 def _checkout(
@@ -1473,6 +1817,24 @@ def _find_taken(slots: list[Slot], branch: str) -> Slot:
         if slot.state == "taken" and slot.branch == branch:
             return slot
     raise PoolError(f"no taken slot has branch {branch!r}")
+
+
+def _orphaned(slot: Slot) -> bool:
+    """A warming slot whose warming process is gone, so nothing will finish it.
+
+    Slots warmed by versions that did not record the process are left alone:
+    there is no way to tell whether their warm is still running.
+    """
+    return (
+        slot.state == "warming"
+        and slot.lease_pid is not None
+        and slot.lease_pid != os.getpid()
+        and not _pid_alive(slot.lease_pid)
+    )
+
+
+def _refreshable(slot: Slot) -> bool:
+    return slot.state in REFRESHABLE or _orphaned(slot)
 
 
 def _waiting(slots: list[Slot]) -> int:

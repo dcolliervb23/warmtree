@@ -289,19 +289,23 @@ def build_parser() -> argparse.ArgumentParser:
         "folding their folders and dependencies into the pool. Dirty trees, "
         "unmerged branches, and slots other sessions hold are skipped with "
         "a reason. A taken slot whose branch was squash-merged (its whole "
-        "change is one commit on base) is released too, and the branch "
-        "kept. A slot taken under a placeholder branch that no longer "
-        "exists is judged by the branch it has checked out, if commits were "
-        "made on that branch. Worktrees a tool made inside a slot are "
-        "removed when nothing was done in them since they were made and they "
-        "pass the checks below; the rest are listed, and a merged slot "
-        "still holding one is not released. With --detached, clean hand-made "
-        "worktrees parked on a detached HEAD whose commit is an ancestor "
-        "of base are removed, unless they are locked, mid-operation, hold "
-        "commits or nested repositories only they have, hold ignored files "
-        "that are not dependency or build folders, or moved in the last 14 days. "
-        "With --dry-run nothing changes: sweep lists what it would clean up, "
-        "what needs you, and what is still in flight.",
+        "change is one commit on base) or whose upstream branch was deleted "
+        "is released too, and the branch kept. A slot taken under a "
+        "placeholder branch that no longer exists is judged by the branch "
+        "it has checked out, if commits were made on that branch. Worktrees "
+        "a tool made inside a slot are removed when nothing was done in them "
+        "since they were made and they pass the checks below; the rest are "
+        "listed, and a merged slot still holding one is not released. With "
+        "--detached, clean hand-made worktrees parked on a detached HEAD "
+        "whose commit is an ancestor of base are removed, unless they are "
+        "locked, mid-operation, hold commits or nested repositories only "
+        "they have, hold ignored files that are not dependency or build "
+        "folders, or moved in the last 14 days. With --dry-run nothing "
+        "changes: sweep lists what it would clean up, what needs you, and "
+        "what is still in flight. With --interactive, sweep lists the "
+        "uncommitted files in each dirty worktree and asks before discarding "
+        "them. With --older-than, sweep also releases clean taken slots "
+        "whose lease is at least that old, keeping unmerged branches.",
         epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
         "then warmtree sweep --fetch --dry-run to see the plan, then "
         "warmtree sweep --fetch",
@@ -322,6 +326,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="change nothing; list what sweep would clean up, what needs you, "
         "and what is still in flight",
+    )
+    sweep.add_argument(
+        "-i",
+        "--interactive",
+        action="store_true",
+        help="list uncommitted files and ask before discarding and releasing",
+    )
+    sweep.add_argument(
+        "--older-than",
+        metavar="AGE",
+        help="release clean taken slots whose lease is at least AGE old "
+        "(e.g. 7d), keeping unmerged branches",
     )
     sweep.set_defaults(func=cmd_sweep)
 
@@ -687,7 +703,7 @@ def cmd_take(args: argparse.Namespace) -> int:
         print(slot.path)
 
     if args.refill_background:
-        _spawn_background(pool.repo_root, "fill")
+        _spawn_background(pool, "fill")
         note("refilling in the background")
     elif not args.no_refill:
         for created in pool.fill():
@@ -732,6 +748,22 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     return 0
 
 
+def _confirm_sweep_discard(path: Path, branch: str, changes: str) -> bool:
+    print(f"\nUncommitted files in {path} ({branch}):", file=sys.stderr)
+    print(changes, end="", file=sys.stderr)
+    print(
+        "Discard ALL tracked changes and delete untracked files, then release? "
+        "Ignored files are kept. [y/N] ",
+        end="",
+        file=sys.stderr,
+        flush=True,
+    )
+    try:
+        return sys.stdin.readline().strip().lower() in {"y", "yes"}
+    except EOFError:
+        return False
+
+
 SWEEP_GROUPS = (
     ("clean", "would clean up:"),
     ("needs-you", "needs you:"),
@@ -769,7 +801,11 @@ def print_sweep_plan(results: list) -> None:
 
 def cmd_sweep(args: argparse.Namespace) -> int:
     results = _pool().sweep(
-        fetch=args.fetch, detached=args.detached, dry_run=args.dry_run
+        fetch=args.fetch,
+        detached=args.detached,
+        dry_run=args.dry_run,
+        older_than=args.older_than,
+        confirm_discard=_confirm_sweep_discard if args.interactive else None,
     )
     if args.dry_run:
         print_sweep_plan(results)
@@ -1029,7 +1065,7 @@ def _maybe_auto_refresh(pool: Pool) -> None:
             before = None  # never refreshed: overdue by definition
         stamp.touch()
     try:
-        _spawn_background(pool.repo_root, "refresh", "--fetch")
+        _spawn_background(pool, "refresh", "--fetch")
     except OSError:
         # Give the duty back rather than suppressing retries for a
         # whole interval.
@@ -1046,14 +1082,31 @@ def _pool() -> Pool:
     return Pool(root, config.load(root), log=note)
 
 
-def _spawn_background(repo_root: Path, *args: str) -> None:
-    """Start a warmtree command detached from this process and terminal."""
+BACKGROUND_LOG = "background.log"
+BACKGROUND_LOG_LIMIT = 1_000_000  # bytes; start the log over past this
+
+
+def _spawn_background(pool: Pool, *args: str) -> None:
+    """Start a warmtree command detached from this process and terminal.
+
+    Its output is appended to background.log in the pool dir, so a refresh
+    or fill that fails with no one watching still leaves a reason behind.
+    """
     command = [sys.executable, "-m", "warmtree", *args]
+    pool.dir.mkdir(parents=True, exist_ok=True)
+    log_path = pool.dir / BACKGROUND_LOG
+    mode = "a"
+    if log_path.exists() and log_path.stat().st_size > BACKGROUND_LOG_LIMIT:
+        mode = "w"
+    log = open(log_path, mode, encoding="utf-8")
+    started = datetime.now(UTC).isoformat(timespec="seconds")
+    log.write(f"--- {started} warmtree {' '.join(args)}\n")
+    log.flush()
     options: dict = {
-        "cwd": repo_root,
+        "cwd": pool.repo_root,
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": log,
+        "stderr": subprocess.STDOUT,
     }
     if sys.platform == "win32":
         options["creationflags"] = (
@@ -1061,7 +1114,10 @@ def _spawn_background(repo_root: Path, *args: str) -> None:
         )
     else:
         options["start_new_session"] = True
-    subprocess.Popen(command, **options)
+    try:
+        subprocess.Popen(command, **options)
+    finally:
+        log.close()  # the child keeps its own handle
 
 
 def _age(timestamp: str) -> str:
