@@ -370,6 +370,11 @@ def untouched_since_created(path: Path) -> bool:
         made_at = _head_written_at_creation(path)
         if made_at is None:
             return False
+    # gc expires unreachable entries first, so a commit made here can drop
+    # out of the history while the creation entry stays: HEAD itself must
+    # still be the commit the tree was made at.
+    if run(["rev-parse", "HEAD"], cwd=path) != made_at:
+        return False
     for old, new in entries:
         moved_from_elsewhere = old.strip("0") and old != made_at
         if new != made_at or moved_from_elsewhere:
