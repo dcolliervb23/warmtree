@@ -108,16 +108,26 @@ of being deleted.
 Branches without a checkout need no onboarding: they are just refs, and
 `warmtree take <branch>` is how they get a workspace from now on. And for
 the pile of worktrees whose branches merged long ago, one command folds
-them all in:
+them all in. Look first, then sweep:
 
 ```sh
+warmtree sweep --fetch --dry-run   # what it would do, and what needs you
 warmtree sweep --fetch
 ```
 
 Every worktree (and taken slot) on a branch git certifies as merged is
 released into the pool — folder, dependencies and all — where it serves as
 a warm slot or quietly shrinks away later. Dirty trees and unmerged
-branches are left exactly where they are.
+branches are left exactly where they are, and the dry run lists them under
+"needs you" or "still in flight" so you know what is yours to settle.
+Detached checkouts of merged PRs are left too; `--detached` removes the
+ones that hold no work of their own.
+
+Squash merges count: a slot whose branch landed on base as one squashed
+commit is released, and its branch is kept for you to delete. Worktrees
+that agent tools create inside a slot (a review loop's checkouts, say) are
+removed once they have sat idle for 14 days with nothing done in them;
+any that hold work are listed instead.
 
 ## Commands
 
@@ -126,30 +136,30 @@ branches are left exactly where they are.
 | `warmtree init [--force] [--no-skill] [--user-skill] [--no-instructions]` | Write a starter `.warmtree.toml`. Pre-fills `lockfiles` from what it finds in the repo. Never guesses your install command. Installs the agent skill for any coding agent it detects; `--user-skill` puts it in your home directory instead so the repo never contains it, `--no-skill` skips it entirely. Also adds the prefer-warmtree block to your user-level agent instructions (`--no-instructions` skips that). |
 | `warmtree instructions [--repo] [--tool T]` | Add a marked prefer-warmtree block to agent instruction files — your user-level ones by default (`~/.claude/CLAUDE.md`, `~/.copilot/copilot-instructions.md`, `~/.codex/AGENTS.md`), or the repo's with `--repo`. Only the marked block is ever touched; re-runs update it in place. |
 | `warmtree skill [--tool T] [--user] [--force]` | Install or refresh the agent skill in the tool folders this repo uses, or in the ones named with `--tool`. `--user` installs into the tools' personal skills folders in your home directory (`~/.claude/skills`, `~/.copilot/skills`, `~/.codex/skills`, `~/.cursor/skills`) so no repo ever contains the file; it works outside a repo and covers every repo at once. Never overwrites an edited copy without `--force`. |
-| `warmtree fill` | Create slots until `size` are ready. Each slot is a worktree with a detached HEAD at the base branch, with `copy` files copied in and `run` commands executed. |
-| `warmtree take <branch> [--from REF]` | Claim the most recently used ready slot. Checks out `<branch>` if it exists — locally, or on origin, where the local branch is created from the remote and tracks it. Otherwise creates it from `REF` or the base. Notes on stderr when local and origin tips differ. Prints the path, then refills the pool. Taking a branch that is already in a taken slot prints that same slot's path again instead of failing. |
+| `warmtree fill` | Create slots until `size` are waiting (ready, warming, or stale; taken slots do not count). Each slot is a worktree with a detached HEAD at the base branch, with `copy` files copied in and `run` commands executed. |
+| `warmtree take <branch> [--from REF]` | Claim the most recently used ready slot. Checks out `<branch>` if it exists — locally, or on origin, where the local branch is created from the remote and tracks it. Otherwise creates it from `REF` or the base. `--from` wins over origin: with it, a branch that exists only on origin is created fresh at `REF` and tracks nothing. Notes on stderr when local and origin tips differ. Prints the path, then refills the pool. Taking a branch that is already in a taken slot prints that same slot's path again instead of failing. |
 | `warmtree take --scratch` | Claim a slot on a generated `scratch/<id>` branch, for throwaway work that does not deserve a name. |
 | `warmtree take ... --no-refill` | Skip the refill. |
 | `warmtree take ... --json` | Print a JSON object (`path`, `slot`, `branch`, `cold`) instead of the bare path. |
 | `warmtree take ... --refill-background` | Refill in a detached process and return immediately. |
-| `warmtree release <branch> [--keep-branch] [--force]` | Park the slot back on the base branch and mark it ready. Refuses a dirty tree unless `--force`. Deletes the branch if it is merged; an unmerged branch is always kept. Refuses a slot leased to another still-running session (the one that ran `take` or `adopt`); `--force` overrides. `--json` prints `slot`, `branch`, `branch_deleted`. |
+| `warmtree release <branch> [--keep-branch] [--force] [--json]` | Park the slot back on the base branch and mark it ready. Refuses a dirty tree, a paused bisect, rebase, or merge, a slot switched to another branch, or one holding commits on a detached HEAD that no branch holds, unless `--force`. Deletes the branch if it is merged; an unmerged branch, and the base branch, are always kept. Refuses a slot leased to another still-running session (the one that ran `take` or `adopt`); `--force` overrides. `--json` prints `slot`, `branch`, `branch_deleted`. |
 | `warmtree exec <branch> -- <command...>` | Run a command inside the slot holding `<branch>`, with `WARMTREE_SLOT` set. Streams and exit code pass through, so `warmtree exec fix/tests -- npm test` behaves like running it there. Does not pin the slot: do not release a branch while a command still runs in it. |
 | `warmtree adopt <path>` | Register an existing worktree as a taken slot, in place; nothing on disk changes. At `release` the folder moves into the pool and its dependencies are recycled. |
-| `warmtree sweep [--fetch] [-i]` | Fold finished work into the pool: release taken slots whose branch is merged, and adopt-then-release hand-made worktrees whose branch is merged. Skips dirty trees, unmerged branches, and slots other sessions hold. `--fetch` first, so branches merged only upstream count. Squash merges are detected when the full branch patch matches a single base commit; these slots are released with their local branches kept. Conflict resolutions or later branch edits can prevent a match. |
-| `warmtree refresh [--fetch]` | Move every waiting slot to the current base commit and re-copy files. `--fetch` fetches first and parks slots on `origin/<base>`, so they track the remote even when your local base branch is behind; your own checkout is never touched. Re-runs `run` only in slots whose lockfile hashes changed or whose last warm failed. Skips taken slots. |
-| `warmtree size [N]` | Show the configured size and a count of slots by state. With `N`, write the new size to `.warmtree.toml` and grow or shrink the pool to match. Shrinking removes ready slots only. |
+| `warmtree sweep [--fetch] [--detached] [--dry-run] [--interactive] [--older-than AGE]` | Fold finished work into the pool: release taken slots whose branch is merged, and adopt-then-release hand-made worktrees whose branch is merged. Skips dirty trees, unmerged branches, and slots other sessions hold. `--fetch` first, so branches merged only upstream count, and a taken slot whose branch's upstream was deleted is released too with its branch kept. A taken slot whose branch was squash-merged — its whole change sits on base as one commit, found by comparing the change's fingerprint (`git patch-id`) with base's commits — is released too, and its branch is kept. A slot taken under a placeholder branch that no longer exists is judged by the branch it has checked out, if commits were made on that branch (its reflog says so); the report shows `(<branch>, taken as <placeholder>)`. Worktrees nested inside a slot, such as a review tool's checkouts, are removed when nothing happened in them since they were made (HEAD never left the commit they were made at, and they have no refs of their own) and they pass every `--detached` check below except the merged one; the rest are listed, and a merged slot still holding one is not released. `--detached` also removes hand-made worktrees parked on a detached HEAD whose commit is already an ancestor of base — validation checkouts of merged PRs — but keeps any that has uncommitted changes, is locked, has a bisect, rebase, or merge in progress, holds commits made there that no surviving ref reaches, contains a submodule or another nested git repository, holds ignored files other than whole dependency, cache, and build folders (an `.env`, even inside `build/`, keeps it), or had its HEAD move in the last 14 days; sweep says which. Without the flag, sweep prints a hint when it sees a removable one. `--dry-run` changes nothing and lists the worktrees sweep decides about in four groups: what it would clean up, what needs you (uncommitted changes, stranded commits, an `.env`, a paused bisect), what only `--detached` would remove, and what is still in flight. A branch squash-merged with edits made while merging still looks unmerged and shows as in flight; release those yourself. `--interactive` (or `-i`) lists every uncommitted file in a dirty worktree whose branch landed and prompts before discarding it and releasing; only `y` or `yes` agrees. `--older-than 7d` also releases clean taken slots whose lease is at least that old, even if their branch is unmerged, keeping the branch. |
+| `warmtree refresh [--fetch]` | Move every waiting slot to the current base commit and re-copy files. `--fetch` fetches first and parks slots on `origin/<base>`, so they track the remote even when your local base branch is behind; your own checkout is never touched. Re-runs `run` only in slots whose lockfile hashes changed or whose last warm failed. Skips taken slots. Never resets or trims a waiting slot holding someone's work: one with a branch checked out by hand is marked taken on that branch, and one with a paused rebase or bisect, or commits on its detached HEAD, is left alone. A slot folder that is no longer this repo's worktree is left alone too, and a missing one is skipped; `doctor` reports both. A slot that fails to reset or warm is marked stale and reported, and the rest of the pool is still refreshed; the exit code is 1 if any slot failed. Refuses, changing nothing, when the base branch does not exist (renamed or deleted). |
+| `warmtree size [N]` | Show the configured size and a count of slots by state. With `N`, write the new size to `.warmtree.toml` and grow or shrink the pool to match. Growing warms the new slots before returning. Shrinking removes only waiting (ready or stale) slots, and keeps any holding someone's work, as `refresh` does. |
 | `warmtree which` | Name the slot the current directory is inside, as `slot-N <state> <branch>`. Exit 1 if not in a slot. |
 | `warmtree path <branch>` | Print the absolute path of the taken slot holding `<branch>`. Made for agents, whose harnesses reset the working directory between commands: `git -C "$(warmtree path <branch>)" status` works no matter how often that happens. Exit 1 if the branch is not in a taken slot. |
-| `warmtree remove [SLOT...] [--all] [--force]` | Delete slots and their worktree registrations. Taken slots need `--force`. |
+| `warmtree remove [SLOT...] [--all] [--force]` | Delete slots, their worktree registrations, and their installed dependencies. Taken slots, waiting slots holding someone's work (a branch checked out by hand, a paused rebase or bisect, commits on the detached HEAD), adopted slots whose folder still lives outside the pool directory, and slots in a state written by a newer warmtree or a fork need `--force`; their work is lost. |
 | `warmtree status [--json] [--du]` | Table of slots: name, state, branch, age, last warm, path. `--json` for scripts and agents. `--du` adds a SIZE column and a total, measuring what the pool costs on disk; with `--json` it adds a `du_bytes` field per slot. |
-| `warmtree doctor [--fix]` | Report drift between `state.json`, git, and the filesystem: deleted directories, lost registrations, stuck warming states, ready slots hijacked by a stray checkout, untracked directories in the pool. `--fix` applies the safe repairs. |
+| `warmtree doctor [--fix]` | Report drift between `state.json`, git, and the filesystem: deleted directories, lost registrations, stuck warming states, waiting (ready or stale) slots hijacked by a stray checkout, untracked directories in the pool. `--fix` applies the safe repairs. Exits 1 while any finding is left unfixed. |
 
 Slot states:
 
 - `ready`: parked on base, warm, free to take.
 - `taken`: a branch is checked out and someone is working in it.
 - `warming`: `run` commands are executing right now, in `fill` or `refresh`.
-- `stale`: the last warm failed. `refresh` retries it. `take` never hands out a
+- `stale`: the last warm or reset failed. `refresh` retries it. `take` never hands out a
   stale slot.
 
 If no slot is ready, `take` falls back to a normal `git worktree add`, tells
@@ -165,12 +175,14 @@ to warm.
 ```toml
 [pool]
 size = 2                       # slots to keep ready; taken slots do not count
+# max_slots = 10               # optional cap on total managed slots; omitted means unlimited
 # base = "main"                # branch slots park on; default: the repo's default branch
 # dir = "../.warmtree/app"     # where slots live; default: ../.warmtree/<repo name>
 lockfiles = ["package-lock.json", "uv.lock"]  # re-warm only when one of these changes
 # git_hooks = false            # run the repo's git hooks during pool operations
 # refresh_every = "24h"        # self-refresh when a command finds the pool staler; "off" disables
 # shrink_after = "14d"         # trim surplus ready slots unused this long back to size; "off" keeps them
+# auto_sweep = false           # sweep finished work back into the pool at each refresh
 
 [warm]
 run = ["npm ci"]               # commands run inside a slot at fill and refresh time
@@ -183,12 +195,24 @@ Details worth knowing:
 - `run` commands go through the shell, in order, inside the slot, with
   `WARMTREE_SLOT=<n>` in the environment. Output is captured and shown only
   when a command fails. warmtree has no idea what npm or dotnet are; you do.
-- `copy` paths are relative to the repo root. Files missing from the main
-  worktree are skipped. With `env = true`, copied files named like `.env`,
-  `.env.local`, or `app.env` get a `WARMTREE_SLOT=<n>` line appended, so your
-  project can derive a per-slot port or database name from it.
+- `copy` paths are relative to the repo root; absolute paths and `..` are
+  rejected. Files missing from the main worktree are skipped. A copy never
+  writes outside the slot: a symlink or hard link at that path in a slot is
+  replaced by a real copy, leaving the file it led to alone, and a folder
+  that links outside the slot is refused and the slot marked stale. With
+  `env = true`, copied files named like `.env`, `.env.local`, or `app.env`
+  get a `WARMTREE_SLOT=<n>` line appended, so your project can derive a
+  per-slot port or database name from it.
 - `lockfiles` are hashed inside the slot after each warm. `refresh` re-runs
   `run` only when a hash differs.
+- `max_slots` caps the total number of managed slots, taken and warming
+  included. Filling stops at the cap, and a cold take or adoption at the cap
+  fails. Lowering the cap never removes existing slots.
+- `auto_sweep = true` makes `refresh` (including the background self-refresh)
+  run `sweep` first, so merged work rejoins the pool before waiting slots are
+  brought up to base. Fresh branches with no commits yet are left alone.
+- Background `refresh` and `fill` output is appended to `background.log` in
+  the pool directory, so a failure with nobody watching still leaves a reason.
 - `warmtree size N` edits the `size` line in place. Your comments and other
   keys are left alone.
 - Pool operations skip the repo's git hooks by default. A checkout hook
@@ -311,7 +335,10 @@ costs the install and every `warmtree take` costs a fraction of a second.
 - **State is one JSON file with a file lock.** `state.json` lives in the pool
   directory and is rewritten atomically. `take` holds an OS file lock while it
   picks a slot, so two agents calling `take` at the same moment get two
-  different slots.
+  different slots. From the release after 0.9.0, slot fields written by a
+  newer version or a fork are kept as read, so the file still loads and
+  saving never drops them. 0.9.0 and earlier fail on such fields; upgrade
+  every install that shares a pool.
 - **Standard library only.** warmtree has to run before your project's own
   dependencies exist. That is the whole point.
 
@@ -383,27 +410,3 @@ The workflow refuses to publish if the tag and the package version disagree.
 ## License
 
 MIT
-
-### Interactive sweep
-
-Run `warmtree sweep --fetch --interactive` (or `-i`) to review dirty worktrees
-whose branches have merged. Before releasing each dirty worktree, sweep lists
-all modified, staged, deleted, and untracked files and asks whether to discard
-those changes and release it. Only `y` or `yes` approves; Enter, any other answer,
-or end of input skips that worktree. Ignored files such as installed dependencies
-are kept. Unmerged branches and slots held by another live session remain skipped.
-Without `--interactive`, dirty worktrees are skipped as before.
-
-
-### Optional slot limit and aging
-
-Set `[pool] max_slots = 10` to cap the total number of managed slots,
-including taken and warming slots. Filling stops at the cap; a cold take or
-adoption at the cap fails. Existing slots are not removed if the cap is lowered.
-Omit the setting for the default unlimited behavior.
-
-`warmtree sweep --older-than 7d` also releases taken slots whose lease began
-at least seven days ago, even when their branches are unmerged. Unmerged
-branches are retained. Dirty worktrees and slots held by another live session
-are still skipped. Slots without a recorded lease time are not aged out.
-Intervals use `m`, `h`, or `d`.

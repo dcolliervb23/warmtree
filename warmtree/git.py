@@ -48,12 +48,15 @@ def allow_hooks(allowed: bool) -> None:
     _hooks_allowed = allowed
 
 
-def run(args: list[str], cwd: Path, *, strip: bool = True) -> str:
+def run(
+    args: list[str], cwd: Path, stdin: str | None = None, *, strip: bool = True
+) -> str:
     """Run `git <args>` in cwd and return stripped stdout."""
     prefix = [] if _hooks_allowed else ["-c", f"core.hooksPath={_no_hooks_path()}"]
     result = subprocess.run(
         ["git", *prefix, *args],
         cwd=cwd,
+        input=stdin,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -166,60 +169,90 @@ def is_ancestor(repo: Path, ref: str, of: str) -> bool:
     return True
 
 
-def patch_ids(repo: Path, patch: str) -> set[str]:
-    """Fingerprint patches without ignoring whitespace (unlike git cherry)."""
-    # Log inserts empty separators between commits. --verbatim counts those,
-    # so remove only truly empty lines (blank diff lines carry a prefix).
-    patch = "\n".join(line for line in patch.splitlines() if line) + "\n"
-    result = subprocess.run(
-        ["git", "patch-id", "--verbatim"],
-        cwd=repo,
-        input=patch,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-    )
-    if result.returncode:
-        raise GitError(result.stderr.strip())
-    return {line.split()[0] for line in result.stdout.splitlines()}
+# How squash_landed renders every diff it fingerprints. No context lines, so
+# base moving around a change does not alter it; full object ids, which
+# patch-id hashes for a binary file in place of its contents, so two
+# different binary edits never look alike; and fixed choices for every
+# option a user's config could otherwise change on one side only.
+_FINGERPRINT_DIFF = (
+    "-U0",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--full-index",
+)
 
 
-def is_squash_merged(
-    repo: Path, branch: str, base: str, history: dict[str, set[str]]
-) -> bool:
-    """Match the branch's entire net patch to one commit on base.
+def squash_landed(repo: Path, branch: str, base_ref: str) -> str | None:
+    """The short sha of the commit on base that holds the branch's change.
 
-    Cache base history by fork point for a sweep. An empty patch is not
-    evidence of a squash merge. No refs, index, or worktree are changed.
+    A squash merge puts a branch's whole change on base as one new commit,
+    so the branch is never an ancestor of base. Its fingerprint (patch-id)
+    still equals that commit's: the diff from the merge base to the branch
+    tip is the same change. Only commits after the merge base that touch
+    the branch's files are compared. A fingerprint ignores whitespace and
+    line positions, so a match is only a candidate: it counts once merging
+    the branch into that commit changes nothing. None when no commit
+    matches, which includes a squash edited while merging and a branch
+    with work after it.
     """
+    merge_base = run(["merge-base", branch, base_ref], cwd=repo)
+    names = run(["diff", "--name-only", "-z", merge_base, branch], cwd=repo)
+    paths = [name for name in names.split("\0") if name]
+    if not paths:
+        return None
+    change = run(["diff", *_FINGERPRINT_DIFF, merge_base, branch], cwd=repo)
+    wanted = run(["patch-id", "--stable"], cwd=repo, stdin=change + "\n").split()
+    if not wanted:
+        return None
+    # The paths go on stdin: a branch touching a few hundred files would
+    # pass Windows' command-line limit.
+    history = run(
+        [
+            "log",
+            "--stdin",
+            "-p",
+            *_FINGERPRINT_DIFF,
+            "--full-diff",
+            "--format=commit %H",
+            f"{merge_base}..{base_ref}",
+        ],
+        cwd=repo,
+        stdin="--\n" + "\n".join(paths) + "\n",
+    )
+    if not history:
+        return None
+    found = run(["patch-id", "--stable"], cwd=repo, stdin=history + "\n")
+    for line in found.splitlines():
+        patch_id, commit = line.split()
+        if patch_id == wanted[0] and _holds(repo, commit, branch):
+            return run(["rev-parse", "--short", commit], cwd=repo)
+    return None
+
+
+def _holds(repo: Path, commit: str, branch: str) -> bool:
+    """True when merging `branch` into `commit` would change nothing."""
     try:
-        fork = run(["merge-base", branch, base], cwd=repo)
-        options = ["--no-ext-diff", "--no-textconv", "--binary", "--no-renames"]
-        patch = run(["diff", *options, fork, branch], cwd=repo, strip=False)
-        ids = patch_ids(repo, patch)
-        if not ids:
-            return False
-        if fork not in history:
-            history[fork] = patch_ids(
-                repo,
-                run(
-                    [
-                        "log",
-                        "--no-merges",
-                        "--format=commit %H",
-                        "-p",
-                        *options,
-                        f"{fork}..{base}",
-                    ],
-                    cwd=repo,
-                    strip=False,
-                ),
-            )
-        return ids <= history[fork]
+        merged = run(["merge-tree", "--write-tree", commit, branch], cwd=repo)
     except GitError:
-        # Missing history or an older git without --verbatim is not proof.
-        return False
+        return False  # a conflict, or a git older than 2.38
+    return merged.splitlines()[0] == run(["rev-parse", f"{commit}^{{tree}}"], cwd=repo)
+
+
+_SHOW_ALL = ("--untracked-files=normal", "--ignore-submodules=none")
+
+
+def is_dirty(path: Path) -> bool:
+    """True when the worktree has modified, staged, or untracked files.
+
+    The flags override config that would hide untracked files or submodule
+    changes; --no-optional-locks keeps status from rewriting the index
+    under a git command the user is running.
+    """
+    return bool(
+        run(["--no-optional-locks", "status", "--porcelain", *_SHOW_ALL], cwd=path)
+    )
 
 
 def uncommitted_files(path: Path) -> str:
@@ -231,9 +264,197 @@ def uncommitted_files(path: Path) -> str:
     )
 
 
-def is_dirty(path: Path) -> bool:
-    """True when the worktree has modified, staged, or untracked files."""
-    return bool(run(["status", "--porcelain"], cwd=path))
+def git_dir(path: Path) -> Path:
+    """The worktree's private git directory (.git/worktrees/<name>)."""
+    return Path(run(["rev-parse", "--absolute-git-dir"], cwd=path))
+
+
+# Files git leaves in a worktree's git directory while an operation waits
+# for the user, mapped to the operation's name.
+OPERATION_MARKERS = (
+    ("BISECT_LOG", "bisect"),
+    ("rebase-merge", "rebase"),
+    ("rebase-apply", "rebase"),
+    ("MERGE_HEAD", "merge"),
+    ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ("REVERT_HEAD", "revert"),
+    ("sequencer", "cherry-pick"),
+)
+
+
+def operation_in_progress(path: Path) -> str | None:
+    """Name of the git operation paused in this worktree, if any."""
+    directory = git_dir(path)
+    for marker, operation in OPERATION_MARKERS:
+        if (directory / marker).exists():
+            return operation
+    return None
+
+
+def head_has_unsaved_commits(path: Path, parked: str | None) -> bool:
+    """True when HEAD has commits since `parked` that no ref holds.
+
+    That is what committing on a detached HEAD leaves; moving HEAD away
+    would bury those commits in this worktree's reflog. Only commits past
+    the parked one count: amending or rebasing base can leave the parked
+    commit itself on no branch, and that is nobody's work. Without a usable
+    park (state from an older version, or a parked commit gc pruned) every
+    commit no ref holds counts: at worst the slot is kept when it holds
+    nothing, never reset when it holds work. The reflog is not consulted:
+    a slot's keeps every branch it ever held, rebased-away commits
+    included, and none of that is at risk.
+    """
+    saved = ["--branches", "--tags", "--remotes"]
+    if parked is not None and ref_exists(path, parked):
+        saved.append(parked)
+    return bool(run(["rev-list", "-n", "1", "HEAD", "--not", *saved], cwd=path))
+
+
+def has_stranded_commits(repo: Path, path: Path) -> bool:
+    """True when this worktree holds commits no surviving ref reaches.
+
+    Removing a worktree deletes its HEAD history and its own refs
+    (refs/worktree/*); commits only they reach would be lost. The refs
+    that survive are read from the main worktree.
+    """
+    history = run(["reflog", "show", "--format=%H", "HEAD"], cwd=path)
+    # HEAD's own commit counts too: gc may have emptied the history.
+    history = "\n".join(
+        line for line in (run(["rev-parse", "HEAD"], cwd=path), history) if line
+    )
+    own_refs = run(
+        ["for-each-ref", "--format=%(objectname)", "refs/worktree/"], cwd=path
+    )
+    history = "\n".join(line for line in (history, own_refs) if line)
+    if not history:
+        return False
+    refs = run(["for-each-ref", "--format=^%(objectname)"], cwd=repo)
+    stranded = run(
+        ["rev-list", "--stdin", "--ignore-missing"],
+        cwd=repo,
+        stdin=f"{history}\n{refs}\n",
+    )
+    return bool(stranded)
+
+
+# How close HEAD's timestamp must sit to the worktree's creation for HEAD to
+# count as never having moved. `git worktree add` writes both within
+# milliseconds; a person or tool moving HEAD takes far longer.
+CREATION_WINDOW_SECONDS = 5
+
+
+def creation_logged(path: Path) -> bool:
+    """Whether this worktree's HEAD history still starts at its creation."""
+    try:
+        text = (git_dir(path) / "logs" / "HEAD").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    first = text.split("\n", 1)[0]
+    return bool(first) and not first.split(" ", 1)[0].strip("0")
+
+
+def untouched_since_created(path: Path) -> bool:
+    """True when nothing has happened in this worktree since it was made.
+
+    Its HEAD history starts with its creation (the entry whose old commit
+    is all zeros) and HEAD never left the commit it was made at: `git
+    worktree add -b` also logs a reset to that same commit. It has no refs
+    of its own either.
+
+    `git gc` expires reflogs, which can leave the history empty or without
+    its creation entry. Then the HEAD file stands in: it must still hold
+    the detached commit it was written with when the worktree was made,
+    unchanged since (see _head_written_at_creation). No history file at
+    all, as with reflogs turned off, proves nothing and counts as touched.
+    """
+    log = git_dir(path) / "logs" / "HEAD"
+    try:
+        lines = log.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return False
+    entries = [line.split(" ", 2)[:2] for line in lines if line]
+    if entries and not entries[0][0].strip("0"):
+        made_at = entries[0][1]
+    else:
+        made_at = _head_written_at_creation(path)
+        if made_at is None:
+            return False
+    # gc expires unreachable entries first, so a commit made here can drop
+    # out of the history while the creation entry stays: HEAD itself must
+    # still be the commit the tree was made at.
+    if run(["rev-parse", "HEAD"], cwd=path) != made_at:
+        return False
+    for old, new in entries:
+        moved_from_elsewhere = old.strip("0") and old != made_at
+        if new != made_at or moved_from_elsewhere:
+            return False
+    own_refs = run(["for-each-ref", "--format=%(refname)", "refs/worktree/"], cwd=path)
+    return not own_refs
+
+
+def _head_written_at_creation(path: Path) -> str | None:
+    """The detached commit HEAD was made at, if HEAD never moved since.
+
+    HEAD is rewritten whenever it moves, and `commondir` only when the
+    worktree is made, so equal timestamps mean HEAD still holds what
+    `git worktree add` wrote. A HEAD on a branch moves without being
+    rewritten, so it proves nothing here and gives None.
+    """
+    directory = git_dir(path)
+    try:
+        head = (directory / "HEAD").read_text(encoding="utf-8").strip()
+        head_written = (directory / "HEAD").stat().st_mtime
+        made = (directory / "commondir").stat().st_mtime
+    except OSError:
+        return None
+    if head.startswith("ref:"):
+        return None
+    if abs(head_written - made) > CREATION_WINDOW_SECONDS:
+        return None
+    return head
+
+
+def is_locked(path: Path) -> bool:
+    """True when `git worktree lock` protects this worktree."""
+    return (git_dir(path) / "locked").exists()
+
+
+def gitlinks(path: Path) -> list[str]:
+    """Paths of the submodules the worktree's index records."""
+    output = run(["ls-files", "--stage", "-z"], cwd=path)
+    return [
+        entry.split("\t", 1)[1]
+        for entry in output.split("\0")
+        if entry.startswith("160000 ")
+    ]
+
+
+def head_moved_at(path: Path) -> float:
+    """When HEAD last moved in this detached worktree, as a Unix timestamp.
+
+    A detached HEAD file holds the commit itself, so git rewrites it on
+    every move. Its history file is no guide: `git gc` rewrites that when
+    it expires reflogs, which would make every worktree look used today.
+    """
+    return (git_dir(path) / "HEAD").stat().st_mtime
+
+
+def ignored_paths(path: Path) -> list[str]:
+    """Ignored files and folders in the worktree; folders end in /."""
+    output = run(
+        [
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "-z",
+            "--ignored=matching",
+            *_SHOW_ALL,
+        ],
+        cwd=path,
+    )
+    return [entry[3:] for entry in output.split("\0") if entry.startswith("!! ")]
 
 
 def branch_exists(repo: Path, name: str) -> bool:
@@ -242,6 +463,24 @@ def branch_exists(repo: Path, name: str) -> bool:
     except GitError:
         return False
     return True
+
+
+def committed_on(repo: Path, branch: str) -> bool:
+    """Whether the branch's reflog shows a commit made on it.
+
+    The whole reflog counts, not only the time since a slot was taken. A
+    branch only created, fast-forwarded, merged into, or reset shows none.
+    Without a reflog (expired, or logging turned off) the answer is False,
+    which callers treat as the cautious one.
+    """
+    try:
+        subjects = run(
+            ["reflog", "show", "--format=%gs", f"refs/heads/{branch}", "--"],
+            cwd=repo,
+        )
+    except GitError:
+        return False
+    return any(line.startswith("commit") for line in subjects.splitlines())
 
 
 def ref_exists(repo: Path, ref: str) -> bool:

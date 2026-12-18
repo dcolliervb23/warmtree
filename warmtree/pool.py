@@ -16,7 +16,7 @@ import secrets
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -39,6 +39,125 @@ STATES = ("ready", "taken", "warming", "stale")
 # States refresh works on. Warming slots belong to another process.
 REFRESHABLE = ("ready", "stale")
 
+# The base branch is always merged into itself; sweep must never fold it.
+BASE_REASON = "is the base branch"
+
+# sweep --detached leaves a worktree alone if HEAD moved this recently.
+DETACHED_IDLE_DAYS = 14
+
+# Ignored folders sweep --detached may delete: installed dependencies,
+# caches and build output, all rebuilt by an install or a build. Any other
+# ignored file, such as an .env, keeps the worktree.
+REBUILDABLE_DIRS = frozenset(
+    {
+        "node_modules",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".tox",
+        ".nox",
+        "dist",
+        "build",
+        "target",
+        "bin",
+        "obj",
+        "vendor",
+        ".gradle",
+        ".next",
+        ".nuxt",
+        ".svelte-kit",
+        ".turbo",
+        ".parcel-cache",
+        "coverage",
+    }
+)
+
+
+def _rebuildable(ignored: str) -> bool:
+    """True for an ignored folder git reported whole, named like build output.
+
+    Only the folder itself counts: build/.env is a file the user made, even
+    though it sits in a folder named build.
+    """
+    if not ignored.endswith("/"):
+        return False
+    name = ignored.rstrip("/").rsplit("/", 1)[-1]
+    return name in REBUILDABLE_DIRS or name.endswith(".egg-info")
+
+
+def _nested_repo(path: Path, folders: list[str]) -> str | None:
+    """The first folder under these that holds its own git repository.
+
+    A submodule or a clone inside vendor/ keeps its own uncommitted work and
+    local commits, which the parent worktree's checks cannot see.
+    """
+    for folder in folders:
+        for root, dirs, files in os.walk(path / folder):
+            if ".git" in dirs or ".git" in files:
+                return Path(root).relative_to(path).as_posix()
+    return None
+
+
+def _detached_blocker(
+    repo: Path, path: Path, check_stranded: bool = True
+) -> str | None:
+    """Why a merged, detached worktree must not be removed, or None.
+
+    Each check guards something removal would destroy beyond the commit
+    itself, which base already holds. check_stranded=False skips the
+    stranded-commit check, for callers whose tree's intact HEAD history
+    already proves nothing was committed in it.
+    """
+    if git.is_dirty(path):
+        return "has uncommitted changes"
+    if git.is_locked(path):
+        return "is locked"
+    operation = git.operation_in_progress(path)
+    if operation is not None:
+        return f"a {operation} is in progress"
+    if check_stranded and git.has_stranded_commits(repo, path):
+        return "has commits no branch or tag holds"
+    ignored = git.ignored_paths(path)
+    nested = _nested_repo(
+        path, git.gitlinks(path) + [p for p in ignored if _rebuildable(p)]
+    )
+    if nested is not None:
+        return f"contains a nested git repository: {nested}"
+    precious = [p for p in ignored if not _rebuildable(p)]
+    if precious:
+        named = ", ".join(precious[:3])
+        if len(precious) > 3:
+            named += f" and {len(precious) - 3} more"
+        return f"holds ignored files sweep cannot rebuild: {named}"
+    idle_seconds = datetime.now(UTC).timestamp() - git.head_moved_at(path)
+    if idle_seconds < DETACHED_IDLE_DAYS * 86400:
+        return f"was used within the last {DETACHED_IDLE_DAYS} days"
+    return None
+
+
+def _nested_blocker(repo: Path, path: Path) -> str | None:
+    """Why a worktree nested in a slot must not be removed, or None.
+
+    Nested trees need not be merged: a review tool makes them to read a
+    commit, not to write one. So the bar is that nothing at all happened in
+    the tree since it was made, on top of every check a detached tree gets.
+    The commit it was made at may be held by no ref (a review of a branch
+    since squashed and deleted); that commit is someone else's, not work
+    made here, so it does not keep the tree.
+    """
+    if not git.untouched_since_created(path):
+        return "may hold work made inside it"
+    # A HEAD history that starts at creation, with HEAD still at the
+    # commit the tree was made at, proves no commit was made here. Once gc has
+    # expired it, the HEAD file only shows HEAD never moved after the tree
+    # was made, which a commit straight after creation (or a copy that
+    # reset file times) also looks like; then the commit must be held by a
+    # surviving ref too.
+    return _detached_blocker(repo, path, check_stranded=not git.creation_logged(path))
+
 
 class PoolError(Exception):
     """A pool operation cannot proceed. The message is written for the user."""
@@ -54,26 +173,49 @@ class Slot:
     warmed: str | None = None
     lockfiles: dict[str, str] = field(default_factory=dict)
     # Lease: the session (shell or agent) that took the slot. Set by take
-    # and adopt to their parent process, cleared by release. While a slot is
-    # warming it is the fill or refresh process doing the warm, so a slot
-    # whose warm died can be told from one still in progress. Optional with
+    # and adopt to their parent process, cleared by release. Optional with
     # defaults so state files from older versions load unchanged.
     lease_pid: int | None = None
     lease_since: str | None = None
     # When the slot last went back to ready. The idle clock for shrinking;
     # a fill-created slot that was never taken idles from `created`.
     released: str | None = None
+    # The commit the slot was last parked on, by fill, refresh, or release.
+    # Commits on a detached HEAD count as someone's work only past this
+    # point: the parked commit itself may later be rewritten off base.
+    parked: str | None = None
+    # Fields this version does not know, written by a newer version or a
+    # fork. Kept as read and written back unchanged, so loading never
+    # fails on them and saving never drops them. This version never
+    # updates them, so whoever adds a field must treat it as possibly
+    # stale: an older version may have taken, released, or refreshed the
+    # slot since it was written.
+    extra: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def number(self) -> int:
         return int(self.name.rsplit("-", 1)[1])
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        extra = data.pop("extra")
+        # Known fields come first and always win over an extra of the
+        # same name.
+        return {**data, **{k: v for k, v in extra.items() if k not in data}}
+
+    def known_dict(self) -> dict:
+        """Only the fields this version defines, without any extras."""
+        data = asdict(self)
+        del data["extra"]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict) -> "Slot":
-        return cls(**data)
+        known = {f.name for f in fields(cls)} - {"extra"}
+        return cls(
+            **{key: value for key, value in data.items() if key in known},
+            extra={key: value for key, value in data.items() if key not in known},
+        )
 
 
 @dataclass
@@ -81,6 +223,7 @@ class Refreshed:
     slot: Slot
     moved: bool  # HEAD moved to a newer base commit
     rewarmed: bool  # the run commands executed again
+    error: str | None = None  # why this slot failed; it is now stale
 
 
 @dataclass
@@ -89,8 +232,46 @@ class Swept:
 
     name: str  # slot name, or a worktree path
     branch: str | None
-    action: str  # released | folded | kept | skipped
+    action: str  # released | folded | removed | kept | skipped
     reason: str
+    taken_as: str | None = None  # the name a renamed slot was taken under
+
+    @property
+    def held(self) -> str:
+        """What the worktree holds, for printing: its branch, or detached."""
+        held = self.branch if self.branch is not None else "detached"
+        if self.taken_as is not None:
+            held += f", taken as {self.taken_as}"
+        return held
+
+    @property
+    def group(self) -> str:
+        """What this decision asks of the user.
+
+        clean: sweep does (or did) the cleanup. needs-you: sweep leaves it
+        because it holds work only the user can settle. with-detached: a
+        detached tree only `sweep --detached` removes. in-flight: normal
+        work in progress, nothing to do.
+        """
+        if self.action in ("released", "folded", "removed"):
+            return "clean"
+        if self.action == "skipped":
+            if " is held by process " in self.reason:
+                return "in-flight"
+            return "needs-you"
+        if self.reason.startswith("nested in ") or ", but nested worktree " in (
+            self.reason
+        ):
+            if self.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days"):
+                return "in-flight"
+            return "needs-you"
+        if "(sweep --detached removes it)" in self.reason:
+            return "with-detached"
+        if self.reason.startswith("detached HEAD, merged, but "):
+            if self.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days"):
+                return "in-flight"
+            return "needs-you"
+        return "in-flight"
 
 
 @dataclass
@@ -207,6 +388,7 @@ class Pool:
             # so take() and status() keep working while they run.
             try:
                 git.worktree_add_detached(self.repo_root, path, self.base())
+                parked = git.rev_parse(path, "HEAD")
             except BaseException:
                 with self.locked():
                     slots = self.load_state()
@@ -217,6 +399,7 @@ class Pool:
                     else:
                         self.save_state(slots)
                 raise
+            slot = self._update_slot(name, parked=parked)
             created.append(self._warm(slot, run=True))
 
     def take(
@@ -298,26 +481,19 @@ class Pool:
             claimed = None
             saw_hijack = False
             for candidate in ready:
-                cpath = Path(candidate.path)
-                if not git.owns_worktree(self.repo_root, cpath):
-                    # Not our worktree any more; never claim it, never
-                    # record its branch. Doctor reports it.
+                if not Path(candidate.path).is_dir():
                     self.log(
-                        f"{candidate.name} is not a working tree of this "
-                        "repository; skipping it"
+                        f"{candidate.name} folder is missing; skipped "
+                        "(run warmtree doctor)"
                     )
                     continue
-                head = git.head_branch(cpath)
-                if head is None:
-                    claimed = candidate
-                    break
-                candidate.state = "taken"
-                candidate.branch = head
-                saw_hijack = True
-                self.log(
-                    f"{candidate.name} was marked ready but has {head} "
-                    "checked out; marked taken instead"
-                )
+                if self._leave_alone(candidate):
+                    # Hijacked, not ours, or holding work: never claim it.
+                    # A hijack was just marked taken; save that below.
+                    saw_hijack = True
+                    continue
+                claimed = candidate
+                break
             if saw_hijack:
                 # Persist the observation now: a failure in the checkout
                 # below must not lose what git told us about these slots.
@@ -379,26 +555,14 @@ class Pool:
         out from under it. The lease is the session that took the slot, so
         releasing from that same session always passes, and a lease whose
         process is gone is stale and ignored.
+
+        confirm_discard may approve discarding a dirty tree, but never
+        overrides another refusal such as a live session's lease.
         """
         with self.locked():
             slots = self.load_state()
             slot = _find_taken(slots, branch)
-            path = Path(slot.path)
-            if (
-                not force
-                and slot.lease_pid is not None
-                and slot.lease_pid != os.getppid()
-                and _pid_alive(slot.lease_pid)
-            ):
-                raise PoolError(
-                    f"{slot.name} is held by process {slot.lease_pid} "
-                    f"(since {slot.lease_since}); release from that session, "
-                    "wait for it to exit, or use --force"
-                )
-            original_state = slot.state
-            original_branch = slot.branch
-            original_lease_pid = slot.lease_pid
-            original_lease_since = slot.lease_since
+            original = replace(slot)
             # Claim the slot while the slow git work runs without the lock.
             # Warming keeps take and refresh away; if this process dies, the
             # next refresh recovers the slot the same as a dead warm.
@@ -407,30 +571,30 @@ class Pool:
             slot.lease_pid = os.getpid()
             slot.lease_since = _now()
             self.save_state(slots)
+        path = Path(original.path)
         try:
-            if not git.owns_worktree(self.repo_root, path):
-                raise PoolError(
-                    f"{slot.name} is no longer a working tree of this "
-                    "repository; run `warmtree doctor`"
-                )
-            if not force and git.is_dirty(path):
-                if confirm_discard is None:
-                    raise PoolError(
-                        f"{slot.name} has uncommitted changes; commit or stash them, "
-                        "or use --force to discard them"
-                    )
+            refusal = self._release_refusal(
+                original, force, ignore_dirty=confirm_discard is not None
+            )
+            if refusal is not None:
+                raise PoolError(refusal)
+            if confirm_discard is not None and not force and git.is_dirty(path):
                 changes = git.uncommitted_files(path)
                 if not confirm_discard(path, branch, changes):
                     raise PoolError("uncommitted changes kept; discard declined")
             git.reset_to_detached(path, self.base())
+            parked = git.rev_parse(path, "HEAD")
             branch_deleted = False
-            if not keep_branch:
+            # The base branch is never deleted, merged or not: a hand
+            # checkout of base in a waiting slot is marked taken on it,
+            # and releasing that must not take local base with it.
+            if not keep_branch and branch != self.base():
                 branch_deleted = git.branch_delete(self.repo_root, branch)
             # An adopted slot graduates into the pool directory now, not at
             # adoption: with the branch done, the tree reset, and the lease
             # surrendered, nothing legitimate is watching the old path.
-            home = self.dir / slot.name
-            new_path = slot.path
+            home = self.dir / original.name
+            new_path = original.path
             if path.resolve() != home.resolve():
                 try:
                     # git worktree move into an existing directory NESTS the
@@ -440,15 +604,18 @@ class Pool:
                     self.dir.mkdir(parents=True, exist_ok=True)
                     git.worktree_move(self.repo_root, path, home)
                     new_path = str(home)
-                    self.log(f"{slot.name} moved into the pool at {home}")
+                    self.log(f"{original.name} moved into the pool at {home}")
                 except git.GitError as exc:
                     # Still a working slot at its old address; doctor and
                     # status show where it lives.
-                    self.log(f"{slot.name} stays at {path}: the move failed ({exc})")
+                    self.log(
+                        f"{original.name} stays at {path}: the move failed ({exc})"
+                    )
             with self.locked():
                 slots = self.load_state()
-                current = _find(slots, slot.name)
+                current = _find(slots, original.name)
                 current.path = new_path
+                current.parked = parked
                 current.state = "ready"
                 current.branch = None
                 current.lease_pid = None
@@ -460,7 +627,7 @@ class Pool:
             with self.locked():
                 slots = self.load_state()
                 try:
-                    current = _find(slots, slot.name)
+                    current = _find(slots, original.name)
                 except PoolError:
                     pass
                 else:
@@ -468,12 +635,68 @@ class Pool:
                         current.state == "warming"
                         and current.lease_pid == os.getpid()
                     ):
-                        current.state = original_state
-                        current.branch = original_branch
-                        current.lease_pid = original_lease_pid
-                        current.lease_since = original_lease_since
+                        current.state = original.state
+                        current.branch = original.branch
+                        current.path = original.path
+                        current.lease_pid = original.lease_pid
+                        current.lease_since = original.lease_since
                         self.save_state(slots)
             raise
+
+    def _release_refusal(
+        self, slot: Slot, force: bool = False, *, ignore_dirty: bool = False
+    ) -> str | None:
+        """Why release would refuse this taken slot, or None.
+
+        Shared by release and sweep's dry run, so a dry run predicts exactly
+        the refusals a real release raises.
+        """
+        path = Path(slot.path)
+        if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+            return (
+                f"{slot.name} is no longer a working tree of this "
+                "repository; run `warmtree doctor`"
+            )
+        if (
+            not force
+            and slot.lease_pid is not None
+            and slot.lease_pid != os.getppid()
+            and _pid_alive(slot.lease_pid)
+        ):
+            return (
+                f"{slot.name} is held by process {slot.lease_pid} "
+                f"(since {slot.lease_since}); release from that session, "
+                "wait for it to exit, or use --force"
+            )
+        if not force and slot.branch is not None:
+            # Parking forces a checkout over whatever HEAD holds now. Another
+            # branch means someone moved on to new work in the slot; a
+            # detached HEAD matters only when it holds commits no branch,
+            # tag, or remote does, which would lose their last ref.
+            head = git.head_branch(path)
+            if head is not None and head != slot.branch:
+                return (
+                    f"{slot.name} has {head} checked out, not {slot.branch}; "
+                    f"check out {slot.branch} again, or use --force"
+                )
+            if head is None and git.head_has_unsaved_commits(path, None):
+                return (
+                    f"{slot.name} has commits on a detached HEAD that no branch "
+                    f"holds, not {slot.branch}; put them on a branch, or use "
+                    "--force"
+                )
+        operation = git.operation_in_progress(path)
+        if not force and operation is not None:
+            return (
+                f"{slot.name} has a {operation} in progress; finish or abort "
+                "it, or use --force"
+            )
+        if not force and not ignore_dirty and git.is_dirty(path):
+            return (
+                f"{slot.name} has uncommitted changes; commit or stash them, "
+                "or use --force to discard them"
+            )
+        return None
 
     def adopt(self, path: Path) -> Slot:
         """Register an existing worktree as a taken slot, in place.
@@ -526,8 +749,10 @@ class Pool:
     def sweep(
         self,
         fetch: bool = False,
-        older_than: str | None = None,
+        detached: bool = False,
+        dry_run: bool = False,
         *,
+        older_than: str | None = None,
         confirm_discard: Callable[[Path, str, str], bool] | None = None,
         keep_fresh: bool = False,
     ) -> list["Swept"]:
@@ -538,15 +763,23 @@ class Pool:
         worktrees on merged branches are adopted and released in one
         motion, so their folders and dependencies join the pool. Dirty
         trees, unmerged branches, slots other live sessions hold, and
-        anything that is not ours are skipped with a reason. Squash merges
-        are detected by matching the full branch patch to a base commit,
-        or by the branch's upstream having been deleted (as hosts do when a
-        pull request merges); those slots are released with the local
-        branch preserved.
-        confirm_discard can approve discarding dirty files, but never
-        overrides a live session's lease. Without it, dirty trees are skipped.
-        keep_fresh keeps branches with no commits yet, which otherwise count
-        as merged because they sit on a base commit.
+        anything that is not ours are skipped with a reason. A taken slot
+        whose branch landed through a squash merge (its whole change is one
+        commit on base) or whose upstream branch was deleted is released
+        too, and its branch kept; hand-made worktrees still need git's
+        merged certificate. A hand-made worktree parked on a detached HEAD
+        that is an ancestor of base is reported with a hint; with
+        detached=True the clean ones are removed outright — there is no
+        branch to lose.
+
+        older_than also releases clean taken slots whose lease is at least
+        that old, keeping unmerged branches. confirm_discard may approve
+        discarding a dirty tree. keep_fresh keeps branches with no commits
+        yet, which otherwise count as merged because they sit on base.
+
+        With dry_run=True nothing in the pool or any worktree changes (fetch
+        still updates origin's refs); the results say what a real sweep
+        would do, from the same checks.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -555,15 +788,12 @@ class Pool:
         if git.ref_exists(self.repo_root, remote_ref):
             base_ref = remote_ref
         results: list[Swept] = []
+        base_branch = self.base()
         window = config_interval(older_than, "older_than") if older_than else 0
         cutoff = datetime.now(UTC).timestamp() - window
-
-        history: dict[str, set[str]] = {}
         approved: dict[Path, str] = {}
 
         def confirm(path: Path, branch: str, changes: str) -> bool:
-            # Hand-made worktrees ask before adoption; release checks again
-            # under its lock. Reuse approval only for the same file list.
             if approved.get(path) == changes:
                 return True
             if confirm_discard is not None and confirm_discard(path, branch, changes):
@@ -571,131 +801,308 @@ class Pool:
                 return True
             return False
 
-        def merged(branch: str) -> str | None:
-            if keep_fresh and git.never_moved(self.repo_root, branch):
+        def fresh(branch: str) -> bool:
+            return keep_fresh and git.never_moved(self.repo_root, branch)
+
+        def merged(branch: str) -> bool:
+            return not fresh(branch) and git.is_ancestor(
+                self.repo_root, branch, base_ref
+            )
+
+        def landed(branch: str) -> str | None:
+            """Why a slot's branch is done, or None. Squash-landed branches
+            and ones whose upstream vanished are kept: their own commits are
+            not on base."""
+            if fresh(branch):
                 return None
-            if git.is_ancestor(self.repo_root, branch, base_ref):
+            if merged(branch):
                 return "merged"
-            if git.is_squash_merged(self.repo_root, branch, base_ref, history):
-                return "squash merged; branch kept"
+            try:
+                sha = git.squash_landed(self.repo_root, branch, base_ref)
+            except (git.GitError, OSError):
+                # A deleted branch, or a check the system cannot run:
+                # not proven landed, and the other slots still get swept.
+                return None
+            if sha is not None:
+                return f"squash-merged as {sha}; branch kept"
             if git.upstream_gone(self.repo_root, branch):
                 return "upstream gone; branch kept"
             return None
 
-        def unfinished(branch: str) -> str:
-            if keep_fresh and git.never_moved(self.repo_root, branch):
-                return "no commits yet"
-            return "not merged"
+        def not_merged(branch: str) -> str:
+            return "no commits yet" if fresh(branch) else "not merged"
 
-        self._sync_branches()
-        for slot in self.status():
+        def slots() -> list[Slot]:
+            # status() takes the pool lock, which creates the pool directory;
+            # with no state file there are no slots, and a dry run must not
+            # leave a directory behind.
+            return self.status() if self.state_path.exists() else []
+
+        worktrees = git.worktree_list(self.repo_root)
+        claimed: set[Path] = set()  # nested trees, kept out of the hand-made pass
+        homes = {Path(s.path).resolve(): s.name for s in slots()}
+        for slot in slots():
+            home = Path(slot.path).resolve()
+            # A tree that is itself a slot is that slot's business, but it
+            # still keeps this slot: releasing would reset or move it.
+            trees = [p for p in worktrees if p not in homes and p.is_relative_to(home)]
+            inner = [
+                name
+                for path, name in homes.items()
+                if path != home and path.is_relative_to(home)
+            ]
+            claimed.update(trees)
+            found, stays = self._sweep_nested(slot, trees, dry_run)
+            results.extend(found)
+            if inner:
+                stays = f"holds {', '.join(inner)}"
             if slot.state != "taken" or slot.branch is None:
                 continue
-            reason = merged(slot.branch)
+            # Agents often take a slot under a placeholder and start the real
+            # branch once they know what the work is. The recorded name then
+            # never merges, so judge the branch the slot has checked out --
+            # but only once the recorded branch is gone, and only if work
+            # was committed on the new one. Otherwise a different checkout
+            # means someone moved on to new work here.
+            branch = slot.branch
+            taken_as = None
+            head = self._renamed_to(slot)
+            if head is not None:
+                branch, taken_as = head, slot.branch
+
+            if branch == base_branch:
+                results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
+                continue
+            why = landed(branch)
             old = bool(
                 window
                 and slot.lease_since
                 and datetime.fromisoformat(slot.lease_since).timestamp() <= cutoff
             )
-            if not reason and old:
-                try:
-                    self.release(slot.branch, keep_branch=True)
-                    results.append(Swept(slot.name, slot.branch, "released", "expired"))
-                except PoolError as exc:
-                    results.append(Swept(slot.name, slot.branch, "skipped", str(exc)))
-                continue
-            if not reason:
+            if why is None and old:
+                why = "expired"
+            if why is None:
                 results.append(
-                    Swept(slot.name, slot.branch, "kept", unfinished(slot.branch))
+                    Swept(slot.name, branch, "kept", not_merged(branch), taken_as)
                 )
+                continue
+            if stays is not None:
+                # Releasing would hand the slot to new work with a tree
+                # still inside it; an adopted slot would even move it.
+                results.append(
+                    Swept(slot.name, branch, "kept", f"{why}, but {stays}", taken_as)
+                )
+                continue
+            if taken_as is not None:
+                twin = _recorded_elsewhere(slots(), slot.name, branch)
+                if twin is not None:
+                    # Two slots recorded under one branch would make release
+                    # pick whichever comes first, perhaps the wrong one.
+                    results.append(
+                        Swept(
+                            slot.name,
+                            branch,
+                            "skipped",
+                            f"{why}, but {twin} is also taken for {branch}",
+                            taken_as,
+                        )
+                    )
+                    continue
+            if dry_run:
+                refusal = self._release_refusal(replace(slot, branch=branch))
+                if refusal is None:
+                    results.append(Swept(slot.name, branch, "released", why, taken_as))
+                else:
+                    results.append(
+                        Swept(slot.name, branch, "skipped", refusal, taken_as)
+                    )
                 continue
             try:
-                self.release(
-                    slot.branch,
-                    keep_branch=reason != "merged",
-                    confirm_discard=confirm if confirm_discard else None,
-                )
-                if reason == "merged":
-                    self._certified_delete(slot.branch)
-                results.append(Swept(slot.name, slot.branch, "released", reason))
-            except PoolError as exc:
-                results.append(Swept(slot.name, slot.branch, "skipped", str(exc)))
+                if taken_as is not None:
+                    self._follow_rename(slot.name, taken_as, branch)
+                if why == "merged":
+                    self.release(
+                        branch,
+                        confirm_discard=confirm if confirm_discard else None,
+                    )
+                    self._certified_delete(branch)
+                else:
+                    self.release(
+                        branch,
+                        keep_branch=True,
+                        confirm_discard=confirm if confirm_discard else None,
+                    )
+                results.append(Swept(slot.name, branch, "released", why, taken_as))
+            except (PoolError, git.GitError) as exc:
+                results.append(Swept(slot.name, branch, "skipped", str(exc), taken_as))
 
-        known = {Path(s.path).resolve() for s in self.status()}
+        known = {Path(s.path).resolve() for s in slots()}
         known.add(self.repo_root.resolve())
-        for path in git.worktree_list(self.repo_root):
-            if path in known:
+        pool_root = self.dir.resolve()
+        for path in worktrees:
+            if path in known or path in claimed:
+                continue
+            if path == pool_root or path.is_relative_to(pool_root):
+                # A slot state.json forgot is still a slot, not a hand-made
+                # worktree; doctor owns that drift, sweep must not delete it.
                 continue
             label = str(path)
+            if not path.is_dir():
+                continue  # registration outlived the directory
             if not git.owns_worktree(self.repo_root, path):
                 continue  # not ours to reason about
             branch = git.head_branch(path)
             if branch is None:
-                results.append(Swept(label, None, "kept", "detached HEAD"))
+                head = git.rev_parse(path, "HEAD")
+                if not git.is_ancestor(self.repo_root, head, base_ref):
+                    results.append(Swept(label, None, "kept", "detached HEAD"))
+                    continue
+                try:
+                    blocker = _detached_blocker(self.repo_root, path)
+                except git.GitError as exc:
+                    blocker = f"could not be inspected: {exc}"
+                if blocker is not None:
+                    reason = f"detached HEAD, merged, but {blocker}"
+                    results.append(Swept(label, None, "kept", reason))
+                elif not detached:
+                    results.append(
+                        Swept(
+                            label,
+                            None,
+                            "kept",
+                            "detached HEAD, merged into base "
+                            "(sweep --detached removes it)",
+                        )
+                    )
+                elif dry_run:
+                    results.append(Swept(label, None, "removed", "detached, merged"))
+                else:
+                    try:
+                        git.worktree_remove(self.repo_root, path)
+                        results.append(
+                            Swept(label, None, "removed", "detached, merged")
+                        )
+                    except git.GitError as exc:
+                        results.append(Swept(label, None, "skipped", str(exc)))
                 continue
-            reason = merged(branch)
-            if not reason:
-                results.append(Swept(label, branch, "kept", unfinished(branch)))
+            if branch == base_branch:
+                results.append(Swept(label, branch, "kept", BASE_REASON))
                 continue
-            if git.is_dirty(path) and not confirm(
-                path, branch, git.uncommitted_files(path)
-            ):
-                results.append(Swept(label, branch, "skipped", "uncommitted changes"))
+            if not merged(branch):
+                results.append(Swept(label, branch, "kept", not_merged(branch)))
+                continue
+            if git.is_dirty(path):
+                if (
+                    dry_run
+                    or confirm_discard is None
+                    or not confirm(path, branch, git.uncommitted_files(path))
+                ):
+                    results.append(
+                        Swept(label, branch, "skipped", "uncommitted changes")
+                    )
+                    continue
+            if dry_run:
+                results.append(Swept(label, branch, "folded", "merged"))
                 continue
             try:
                 self.adopt(path)
                 self.release(
                     branch,
-                    keep_branch=reason != "merged",
                     confirm_discard=confirm if confirm_discard else None,
                 )
-                if reason == "merged":
-                    self._certified_delete(branch)
-                results.append(Swept(label, branch, "folded", reason))
+                self._certified_delete(branch)
+                results.append(Swept(label, branch, "folded", "merged"))
             except (PoolError, git.GitError) as exc:
                 results.append(Swept(label, branch, "skipped", str(exc)))
         return results
 
-    def _sync_branches(self) -> None:
-        """Record the branch each taken slot actually has checked out.
+    def _sweep_nested(
+        self, slot: Slot, trees: list[Path], dry_run: bool
+    ) -> tuple[list["Swept"], str | None]:
+        """Remove the worktrees nested in a slot that nothing happened in.
 
-        A branch renamed inside a slot (`git branch -m`) or switched with a
-        plain `git checkout` leaves state naming a branch the slot no longer
-        holds, and sweep would judge, and fail to release, the wrong one.
+        Returns the decisions and, when any tree stays, why the slot must
+        stay with it. A tree that is gone or not ours is left to doctor.
+        """
+        results: list[Swept] = []
+        stays: str | None = None
+        for path in trees:
+            if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+                continue
+            label = str(path)
+            branch = git.head_branch(path)
+            try:
+                blocker = _nested_blocker(self.repo_root, path)
+            except git.GitError as exc:
+                blocker = f"could not be inspected: {exc}"
+            if blocker is not None:
+                reason = f"nested in {slot.name}, but {blocker}"
+                results.append(Swept(label, branch, "kept", reason))
+                stays = stays or f"nested worktree {path} {blocker}"
+                continue
+            if not dry_run:
+                try:
+                    git.worktree_remove(self.repo_root, path)
+                except git.GitError as exc:
+                    results.append(Swept(label, branch, "skipped", str(exc)))
+                    stays = stays or f"nested worktree {path} could not be removed"
+                    continue
+            reason = f"nested in {slot.name}, untouched since created"
+            results.append(Swept(label, branch, "removed", reason))
+        return results, stays
+
+    def _renamed_to(self, slot: Slot) -> str | None:
+        """The branch a taken slot now holds, if its recorded branch is gone.
+
+        None when the recorded branch still exists, HEAD is detached, or the
+        slot is no longer a working tree of this repository (release's own
+        refusal explains that one).
+        """
+        path = Path(slot.path)
+        if slot.branch is None or git.branch_exists(self.repo_root, slot.branch):
+            return None
+        if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+            return None
+        head = git.head_branch(path)
+        if head is None or head == slot.branch:
+            return None
+        return head if git.committed_on(self.repo_root, head) else None
+
+    def _follow_rename(self, name: str, old: str, new: str) -> None:
+        """Record that slot `name`, taken as `old`, now holds branch `new`.
+
+        Sweep calls this just before releasing a slot whose branch was
+        renamed, so release finds the slot under the branch it really has.
+        Everything sweep checked is checked again under the lock, in case the
+        slot changed since.
         """
         with self.locked():
-            snapshot = [
-                (slot.name, slot.branch, Path(slot.path))
-                for slot in self.load_state()
-                if slot.state == "taken"
-            ]
-        changes: list[tuple[str, str | None, str]] = []
-        for name, branch, path in snapshot:
-            if not path.is_dir():
-                continue
-            if not git.owns_worktree(self.repo_root, path):
-                continue
-            head = git.head_branch(path)
-            if head is None or head == branch:
-                continue
-            changes.append((name, branch, head))
-        if not changes:
-            return
+            slots = self.load_state()
+            slot = _find_taken(slots, old)
+            if slot.name != name:
+                raise PoolError(f"{name} is no longer taken as {old}")
+            twin = _recorded_elsewhere(slots, name, new)
+            if twin is not None:
+                raise PoolError(f"{twin} is also taken for {new}")
+            snapshot = replace(slot)
+        if self._renamed_to(snapshot) != new:
+            raise PoolError(f"{name} no longer has {new} checked out")
+        # Re-key only a slot release will take: a refused release must leave
+        # the name its session addresses it by.
+        refusal = self._release_refusal(replace(snapshot, branch=new))
+        if refusal is not None:
+            raise PoolError(refusal)
         with self.locked():
             slots = self.load_state()
-            changed = False
-            for name, branch, head in changes:
-                try:
-                    slot = _find(slots, name)
-                except PoolError:
-                    continue
-                if slot.state != "taken" or slot.branch != branch:
-                    continue
-                self.log(f"{slot.name}: recorded {slot.branch}, has {head} checked out")
-                slot.branch = head
-                changed = True
-            if changed:
-                self.save_state(slots)
+            slot = _find_taken(slots, old)
+            if slot.name != name:
+                raise PoolError(f"{name} is no longer taken as {old}")
+            twin = _recorded_elsewhere(slots, name, new)
+            if twin is not None:
+                raise PoolError(f"{twin} is also taken for {new}")
+            slot.branch = new
+            self.save_state(slots)
+            self.log(f"{name} was taken as {old}; recorded as {new}")
 
     def _certified_delete(self, branch: str) -> None:
         """Remove a branch sweep has already certified as merged.
@@ -714,9 +1121,10 @@ class Pool:
 
         Each slot is moved to the current base commit and its copied files
         are refreshed. The run commands only execute again when a lockfile
-        hash changed or the slot's last warm failed. A slot that fails to
-        warm is marked stale and the others are still refreshed; the failures
-        are raised together as one WarmError at the end.
+        hash changed or the slot's last warm failed.
+
+        A slot that fails to reset or warm is marked stale, its error is
+        recorded on its result, and the rest of the pool is still refreshed.
 
         With fetch=True the remote is fetched first and slots park on
         `origin/<base>` where it exists, so they track the remote even when
@@ -729,6 +1137,14 @@ class Pool:
             remote_ref = f"origin/{base_ref}"
             if git.ref_exists(self.repo_root, remote_ref):
                 base_ref = remote_ref
+        # Checked before any slot is marked warming: a slot left warming by
+        # a failed lookup would never be finished, and every slot would fail
+        # the same way.
+        if not git.ref_exists(self.repo_root, base_ref):
+            raise PoolError(
+                f"base branch {base_ref!r} not found; set [pool] base in "
+                ".warmtree.toml to the branch slots should park on"
+            )
 
         if self.config.auto_sweep:
             self._auto_sweep()
@@ -742,13 +1158,18 @@ class Pool:
             candidates = [s.name for s in self.load_state() if _refreshable(s)]
 
         results = []
-        failures = []
         for name in candidates:
             with self.locked():
                 slots = self.load_state()
                 slot = _find(slots, name)
                 if not _refreshable(slot):
                     continue  # taken since we looked
+                if not Path(slot.path).is_dir():
+                    self.log(
+                        f"{slot.name} folder is missing; skipped (run warmtree doctor)"
+                    )
+                    continue
+                original = replace(slot)
                 if slot.state == "warming":
                     self.log(
                         f"{name}: the warm by process {slot.lease_pid} died "
@@ -763,6 +1184,37 @@ class Pool:
                 self.save_state(slots)
 
             path = Path(slot.path)
+            leave, head, message = self._waiting_verdict(slot, label=original.state)
+            if leave:
+                applied = False
+                with self.locked():
+                    slots = self.load_state()
+                    try:
+                        current = _find(slots, name)
+                    except PoolError:
+                        current = None
+                    if (
+                        current is not None
+                        and current.state == "warming"
+                        and current.lease_pid == os.getpid()
+                    ):
+                        if head is not None:
+                            current.state = "taken"
+                            current.branch = head
+                            current.lease_pid = original.lease_pid
+                            current.lease_since = original.lease_since
+                        else:
+                            current.state = original.state
+                            current.branch = original.branch
+                            current.parked = original.parked
+                            current.lease_pid = original.lease_pid
+                            current.lease_since = original.lease_since
+                        self.save_state(slots)
+                        applied = True
+                if applied and message is not None:
+                    self.log(message)
+                continue
+
             # Whatever stops this slot's refresh must not leave it warming:
             # nothing would ever finish it. A git failure is reported with
             # the warm failures and the rest of the pool is still refreshed.
@@ -770,30 +1222,29 @@ class Pool:
                 base_commit = git.rev_parse(self.repo_root, base_ref)
                 moved = git.rev_parse(path, "HEAD") != base_commit
                 git.reset_to_detached(path, base_commit)
+                slot = self._update_slot(slot.name, parked=base_commit)
                 lockfiles_changed = (
                     warm.hash_lockfiles(path, self.config.lockfiles) != slot.lockfiles
                 )
             except git.GitError as error:
-                self._mark_stale(name)
-                failures.append(f"{name}: {error}")
+                slot = self._update_slot(
+                    slot.name, state="stale", lease_pid=None, lease_since=None
+                )
+                results.append(Refreshed(slot, False, False, error=str(error)))
                 continue
             except BaseException:
                 self._mark_stale(name)
                 raise
             rewarm = was_stale or lockfiles_changed
-            # One slot that fails to warm must not keep the rest of the
-            # pool on an old base. _warm has marked it stale, so the next
-            # refresh tries it again.
             try:
                 slot = self._warm(slot, run=rewarm)
             except warm.WarmError as error:
-                failures.append(f"{name}: {error}")
+                # _warm has marked it stale. One slot's broken warm must not
+                # keep the rest of the pool from moving to base.
+                slot = self._update_slot(slot.name)
+                results.append(Refreshed(slot, moved, rewarm, error=str(error)))
                 continue
             results.append(Refreshed(slot, moved, rewarm))
-        if failures:
-            # Raised before the stamp is touched: a refresh that left slots
-            # stale is not recorded as finished.
-            raise warm.WarmError("refresh left slots stale: " + "; ".join(failures))
         if fetch or results:
             # A no-op pass over an empty pool must not mark it fresh, or
             # slots created just after would sit stale for a full interval.
@@ -820,7 +1271,7 @@ class Pool:
             if item.action in ("released", "folded"):
                 self.log(
                     f"auto sweep {item.action} {item.name} "
-                    f"({item.branch}): {item.reason}"
+                    f"({item.held}): {item.reason}"
                 )
 
     def _shrink(self) -> None:
@@ -839,27 +1290,39 @@ class Pool:
         cutoff = datetime.now(UTC).timestamp() - window
         with self.locked():
             slots = self.load_state()
-            all_ready = [slot for slot in slots if slot.state == "ready"]
-            removable = [slot for slot in all_ready if self._at_home(slot)]
+            if sum(slot.state == "ready" for slot in slots) <= self.config.size:
+                return
+            waiting = [slot for slot in slots if slot.state in REFRESHABLE]
+        kept, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            changed = self._apply_hijacks(slots, hijacks)
             # The floor guards READY slots specifically: warming and stale
             # slots may never make it back, so they earn no credit toward
             # size, or trimming could leave fewer ready than configured.
+            all_ready = [
+                slot
+                for slot in slots
+                if slot.state == "ready" and slot.name not in kept
+            ]
+            removable = [slot for slot in all_ready if self._at_home(slot)]
             surplus = len(all_ready) - self.config.size
-            if surplus <= 0:
-                return
-            # The idle clock is released, or created for a slot never
-            # taken. warmed is deliberately not consulted: a rewarm after
-            # a lockfile change would reset the clock of an unused slot.
-            idle_first = sorted(removable, key=lambda s: s.released or s.created)
             targets: list[Slot] = []
-            for slot in idle_first:
-                if len(targets) >= surplus:
-                    break
-                stamp = slot.released or slot.created
-                if datetime.fromisoformat(stamp).timestamp() > cutoff:
-                    break  # everything after this is younger still
-                targets.append(slot)
+            if surplus > 0:
+                # The idle clock is released, or created for a slot never
+                # taken. warmed is deliberately not consulted: a rewarm after
+                # a lockfile change would reset the clock of an unused slot.
+                idle_first = sorted(removable, key=lambda s: s.released or s.created)
+                for slot in idle_first:
+                    if len(targets) >= surplus:
+                        break
+                    stamp = slot.released or slot.created
+                    if datetime.fromisoformat(stamp).timestamp() > cutoff:
+                        break  # everything after this is younger still
+                    targets.append(slot)
             if not targets:
+                if changed:
+                    self.save_state(slots)
                 return
             gone = {slot.name for slot in targets}
             self.save_state([slot for slot in slots if slot.name not in gone])
@@ -901,6 +1364,105 @@ class Pool:
                     self.save_state(slots)
             raise
 
+    def _waiting_verdict(
+        self, slot: Slot, label: str | None = None
+    ) -> tuple[bool, str | None, str | None]:
+        """Inspect a waiting slot without holding the lock.
+
+        Returns (leave_alone, checked_out_branch, log_message). A branch
+        checked out by hand means someone is working there: the slot is
+        marked taken on that branch, as `take` does, so release can recycle
+        it later. A paused rebase or bisect, or commits on the detached
+        HEAD, keep the slot as it is. A folder that is no longer our
+        worktree belongs to someone else, and git run inside it can act on
+        whatever repository contains it: it is left for doctor to report. A
+        missing folder has nothing to lose.
+        """
+        state = slot.state if label is None else label
+        path = Path(slot.path)
+        if not path.is_dir():
+            return False, None, None
+        if not git.owns_worktree(self.repo_root, path):
+            return (
+                True,
+                None,
+                f"{slot.name} is not a working tree of this repository; "
+                "left alone (see warmtree doctor)",
+            )
+        head = git.head_branch(path)
+        if head is not None:
+            return (
+                True,
+                head,
+                f"{slot.name} was marked {state} but has {head} checked "
+                "out; marked taken instead",
+            )
+        # A detached HEAD is the parked state, but two things on one are
+        # certainly someone's work: a paused operation (a rebase or bisect
+        # detaches HEAD) and commits made there that no branch holds.
+        operation = git.operation_in_progress(path)
+        if operation is not None:
+            return True, None, f"{slot.name} has a {operation} in progress; left alone"
+        if git.head_has_unsaved_commits(path, slot.parked):
+            return (
+                True,
+                None,
+                f"{slot.name} has commits on its detached HEAD that no branch "
+                "holds; left alone",
+            )
+        return False, None, None
+
+    def _leave_alone(self, slot: Slot) -> bool:
+        """Check a waiting slot while holding the lock, and mark a hijack.
+
+        Used by `take`, which already holds the claim lock. The caller saves
+        state.
+        """
+        leave, head, message = self._waiting_verdict(slot)
+        if leave:
+            if head is not None:
+                slot.state = "taken"
+                slot.branch = head
+            if message is not None:
+                self.log(message)
+        return leave
+
+    def _inspect_waiting(
+        self, slots: list[Slot]
+    ) -> tuple[set[str], dict[str, str]]:
+        """Check waiting slots outside the lock.
+
+        Returns the kept non-taken slot names and hijacked name-to-branch
+        pairs, logging what it found. Callers apply the hijacks under the
+        lock before saving state.
+        """
+        kept: set[str] = set()
+        hijacks: dict[str, str] = {}
+        for slot in slots:
+            if slot.state not in REFRESHABLE:
+                continue
+            leave, head, message = self._waiting_verdict(slot)
+            if not leave:
+                continue
+            if head is not None:
+                hijacks[slot.name] = head
+            else:
+                kept.add(slot.name)
+            if message is not None:
+                self.log(message)
+        return kept, hijacks
+
+    def _apply_hijacks(self, slots: list[Slot], hijacks: dict[str, str]) -> bool:
+        """Mark slots that turned out to have a branch checked out as taken."""
+        changed = False
+        for slot in slots:
+            head = hijacks.get(slot.name)
+            if head is not None and slot.state in REFRESHABLE:
+                slot.state = "taken"
+                slot.branch = head
+                changed = True
+        return changed
+
     def _at_home(self, slot: Slot) -> bool:
         """Whether the slot's folder lives in the pool directory."""
         return Path(slot.path).resolve() == (self.dir / slot.name).resolve()
@@ -915,18 +1477,27 @@ class Pool:
         """
         with self.locked():
             slots = self.load_state()
-            surplus = _waiting(slots) - self.config.size
+            waiting = [slot for slot in slots if slot.state in REFRESHABLE]
+        kept, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            changed = self._apply_hijacks(slots, hijacks)
+            surplus = _waiting(slots) - len(kept) - self.config.size
             candidates = sorted(
                 (
                     slot
                     for slot in slots
-                    if slot.state in REFRESHABLE and self._at_home(slot)
+                    if slot.state in REFRESHABLE
+                    and slot.name not in kept
+                    and self._at_home(slot)
                 ),
                 key=lambda slot: slot.number,
                 reverse=True,
             )
             removed = candidates[: max(surplus, 0)]
             if not removed:
+                if changed:
+                    self.save_state(slots)
                 return removed
             gone = {slot.name for slot in removed}
             self.save_state([slot for slot in slots if slot.name not in gone])
@@ -950,10 +1521,44 @@ class Pool:
                 missing = wanted - {slot.name for slot in targets}
                 if missing:
                     raise PoolError(f"no such slot: {', '.join(sorted(missing))}")
+            target_names = {slot.name for slot in targets}
+            waiting = [
+                slot
+                for slot in targets
+                if slot.state in REFRESHABLE and Path(slot.path).is_dir()
+            ]
+        kept_names, hijacks = self._inspect_waiting(waiting)
+        with self.locked():
+            slots = self.load_state()
+            targets = [slot for slot in slots if slot.name in target_names]
+            changed = self._apply_hijacks(slots, hijacks)
+            if changed:
+                self.save_state(slots)  # keep what was learned, even on refusal
+            kept = [
+                slot.name
+                for slot in targets
+                if slot.name in kept_names and slot.state in REFRESHABLE
+            ]
+            if kept and not force:
+                raise PoolError(
+                    f"{', '.join(kept)} holds work that removing would "
+                    "delete; use --force"
+                )
             taken = [slot.name for slot in targets if slot.state == "taken"]
             if taken and not force:
                 raise PoolError(
                     f"{', '.join(taken)} taken; release first or use --force"
+                )
+            # A state written by a newer version or a fork may mean the slot
+            # holds work; this version cannot tell, so it keeps the slot.
+            unknown = [slot for slot in targets if slot.state not in STATES]
+            if unknown and not force:
+                described = ", ".join(
+                    f"{slot.name} is in state {slot.state!r}" for slot in unknown
+                )
+                raise PoolError(
+                    f"{described}, which this version of warmtree does not "
+                    "know; use the version that wrote it, or use --force"
                 )
             away = [slot.name for slot in targets if not self._at_home(slot)]
             if away and not force:
@@ -1066,7 +1671,7 @@ class Pool:
                 # recording its branch would let release reset it later.
                 # Registration is not enough — git keeps listing a replaced
                 # path — so ownership is checked through the shared git dir.
-                if slot.state == "ready" and not git.owns_worktree(
+                if slot.state in REFRESHABLE and not git.owns_worktree(
                     self.repo_root, path
                 ):
                     findings.append(
@@ -1078,8 +1683,9 @@ class Pool:
                             "and `warmtree fill`",
                         )
                     )
-                elif slot.state == "ready":
+                elif slot.state in REFRESHABLE:
                     head = git.head_branch(path)
+                    was = slot.state
                     if head is not None:
                         # Someone checked a branch out in a parked slot
                         # behind warmtree's back. Marking it taken keeps
@@ -1091,7 +1697,7 @@ class Pool:
                         findings.append(
                             Finding(
                                 slot.name,
-                                f"marked ready but has {head} checked out",
+                                f"marked {was} but has {head} checked out",
                                 fixed=fix,
                                 hint=""
                                 if fix
@@ -1196,6 +1802,14 @@ def _find(slots: list[Slot], name: str) -> Slot:
         if slot.name == name:
             return slot
     raise PoolError(f"{name} is no longer in the pool")
+
+
+def _recorded_elsewhere(slots: list[Slot], name: str, branch: str) -> str | None:
+    """Another taken slot recorded under `branch`, by name, or None."""
+    for slot in slots:
+        if slot.name != name and slot.state == "taken" and slot.branch == branch:
+            return slot.name
+    return None
 
 
 def _find_taken(slots: list[Slot], branch: str) -> Slot:

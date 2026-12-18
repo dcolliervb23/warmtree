@@ -82,13 +82,29 @@ def note(message: str) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="warmtree", description="A pool of pre-warmed git worktrees."
+        prog="warmtree",
+        description="A pool of pre-warmed git worktrees: take one for a branch "
+        "in under a second, release it when the branch is done.",
+        epilog="start a repo with warmtree init, then warmtree fill. Agents: "
+        "begin branch work with warmtree which. Run warmtree <command> -h for "
+        "details. Set WARMTREE_AUTO_REFRESH=off to stop background refreshes.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
 
-    init = commands.add_parser("init", help=f"write a starter {CONFIG_NAME}")
-    init.add_argument("--force", action="store_true", help="overwrite an existing file")
+    init = commands.add_parser(
+        "init",
+        help=f"write a starter {CONFIG_NAME}",
+        description=f"Write a starter {CONFIG_NAME} at the repo root, with "
+        "lockfiles pre-filled from what the repo has. It suggests an install "
+        "command but never writes one. Also installs the agent skill for each "
+        "coding agent it detects in the repo, and adds the prefer-warmtree "
+        "block to your user-level agent instructions.",
+        epilog="next: edit [warm] run to add your install command, then warmtree fill",
+    )
+    init.add_argument(
+        "--force", action="store_true", help=f"overwrite an existing {CONFIG_NAME}"
+    )
     init_skill = init.add_mutually_exclusive_group()
     init_skill.add_argument(
         "--no-skill", action="store_true", help="do not install the agent skill"
@@ -108,7 +124,14 @@ def build_parser() -> argparse.ArgumentParser:
     init.set_defaults(func=cmd_init)
 
     skill_cmd = commands.add_parser(
-        "skill", help="install the agent skill where this repo's coding agents look"
+        "skill",
+        help="install the agent skill where this repo's coding agents look",
+        description="Install or refresh the warmtree skill (SKILL.md) where "
+        "each coding agent this repo uses reads skills: .claude/skills, "
+        ".github/skills, .agents/skills, or .cursor/skills. With --user, "
+        "install into each tool's personal skills folder in your home "
+        "directory instead; that works outside any repo. A copy you edited "
+        "is kept unless --force.",
     )
     skill_cmd.add_argument(
         "--tool",
@@ -130,6 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
     instructions = commands.add_parser(
         "instructions",
         help="add a prefer-warmtree block to agent instruction files",
+        description="Add or refresh a marked block telling agents to prefer "
+        "warmtree over git worktree add. It goes in your user-level "
+        "instruction files by default (~/.claude/CLAUDE.md, "
+        "~/.copilot/copilot-instructions.md, ~/.codex/AGENTS.md), or in this "
+        "repo's with --repo. Only the marked block is ever changed.",
     )
     instructions.add_argument(
         "--repo",
@@ -146,10 +174,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     instructions.set_defaults(func=cmd_instructions)
 
-    fill = commands.add_parser("fill", help="create any missing slots")
+    fill = commands.add_parser(
+        "fill",
+        help="create and warm slots until size are waiting",
+        description="Create slots until [pool] size are waiting (ready, "
+        "warming, or stale; taken slots do not count). Each is a "
+        "worktree on a detached HEAD at base, with [warm] copy files copied "
+        "in and [warm] run commands executed. A copy replaces any link at its "
+        "path in the slot and never writes outside it. Warns when run is empty but "
+        "the repo has a lockfile warmtree recognizes.",
+    )
     fill.set_defaults(func=cmd_fill)
 
-    take = commands.add_parser("take", help="claim a ready slot for a branch")
+    take = commands.add_parser(
+        "take",
+        help="claim a ready slot for a branch",
+        description="Claim the most recently used ready slot and check out "
+        "BRANCH in it: the local branch if it exists; else, without --from, "
+        "origin's (created to track it); else a new branch from --from or base. "
+        "--from wins over origin: the new branch starts at REF and tracks "
+        "nothing. Prints only the "
+        "slot's path on stdout; notes go to stderr. With no ready slot it "
+        "falls back to a normal git worktree add and says so. Taking a branch "
+        "that is already in a taken slot prints that slot's path again. "
+        "Refills the pool afterwards.",
+        epilog='bash/zsh: cd "$(warmtree take BRANCH)". Agents: keep the path, '
+        "or print it again later with warmtree path BRANCH.",
+    )
     take.add_argument(
         "branch", nargs="?", help="branch to create or check out in the slot"
     )
@@ -159,14 +210,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="claim a slot on a generated scratch/<id> branch, for throwaway "
         "work that does not deserve a name",
     )
-    take.add_argument("--from", dest="from_ref", metavar="REF", help="start point")
+    take.add_argument(
+        "--from",
+        dest="from_ref",
+        metavar="REF",
+        help="start a new branch at REF instead of base; ignored when the "
+        "branch already exists locally, and used instead of origin's branch "
+        "of the same name",
+    )
     take.add_argument(
         "--json",
         action="store_true",
         help="print a JSON object (path, slot, branch, cold) instead of the path",
     )
     refill = take.add_mutually_exclusive_group()
-    refill.add_argument("--no-refill", action="store_true", help="do not refill")
+    refill.add_argument(
+        "--no-refill",
+        action="store_true",
+        help="do not refill the pool afterwards; refill once later with warmtree fill",
+    )
     refill.add_argument(
         "--refill-background",
         action="store_true",
@@ -174,10 +236,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     take.set_defaults(func=cmd_take)
 
-    release = commands.add_parser("release", help="return a slot to the pool")
+    release = commands.add_parser(
+        "release",
+        help="return a slot to the pool",
+        description="Park the slot holding BRANCH back on base with a "
+        "detached HEAD and mark it ready, keeping its installed dependencies. "
+        "Refuses a dirty tree, a paused bisect, rebase, or merge, a slot "
+        "switched to another branch or holding commits on a detached HEAD "
+        "that no branch holds, and a slot another still-running session "
+        "took, unless --force. Deletes the branch only if it is "
+        "merged; an unmerged branch, and the base branch, are always kept. "
+        "An adopted worktree's folder moves into the pool now.",
+    )
     release.add_argument("branch", help="branch currently checked out in the slot")
-    release.add_argument("--keep-branch", action="store_true", help="keep the ref")
-    release.add_argument("--force", action="store_true", help="discard changes")
+    release.add_argument(
+        "--keep-branch",
+        action="store_true",
+        help="keep the branch even if it is merged",
+    )
+    release.add_argument(
+        "--force",
+        action="store_true",
+        help="discard uncommitted changes and override another live "
+        "session's claim on the slot",
+    )
     release.add_argument(
         "--json",
         action="store_true",
@@ -186,7 +268,15 @@ def build_parser() -> argparse.ArgumentParser:
     release.set_defaults(func=cmd_release)
 
     adopt = commands.add_parser(
-        "adopt", help="move an existing worktree into the pool as a taken slot"
+        "adopt",
+        help="register an existing worktree as a taken slot, in place",
+        description="Register a hand-made worktree of this repo as a taken "
+        "slot. Nothing on disk moves or changes, so open editors, servers, "
+        "and shells keep working. The folder moves into the pool at release, "
+        "once the branch is done. Refuses the main worktree, a worktree on a "
+        "detached HEAD, one that is already a slot, and worktrees of other "
+        "repos. Prints the slot's path.",
+        epilog="many old worktrees at once: warmtree sweep --dry-run",
     )
     adopt.add_argument("path", help="path of the worktree to adopt")
     adopt.set_defaults(func=cmd_adopt)
@@ -198,15 +288,44 @@ def build_parser() -> argparse.ArgumentParser:
         "and adopt-then-release hand-made worktrees whose branch is merged, "
         "folding their folders and dependencies into the pool. Dirty trees, "
         "unmerged branches, and slots other sessions hold are skipped with "
-        "a reason. Squash merges are detected when the full branch patch "
-        "matches a base commit; their local branches are kept.",
-        epilog="onboarding a repo with a pile of old worktrees: "
-        "warmtree init, then warmtree sweep --fetch",
+        "a reason. A taken slot whose branch was squash-merged (its whole "
+        "change is one commit on base) or whose upstream branch was deleted "
+        "is released too, and the branch kept. A slot taken under a "
+        "placeholder branch that no longer exists is judged by the branch "
+        "it has checked out, if commits were made on that branch. Worktrees "
+        "a tool made inside a slot are removed when nothing was done in them "
+        "since they were made and they pass the checks below; the rest are "
+        "listed, and a merged slot still holding one is not released. With "
+        "--detached, clean hand-made worktrees parked on a detached HEAD "
+        "whose commit is an ancestor of base are removed, unless they are "
+        "locked, mid-operation, hold commits or nested repositories only "
+        "they have, hold ignored files that are not dependency or build "
+        "folders, or moved in the last 14 days. With --dry-run nothing "
+        "changes: sweep lists what it would clean up, what needs you, and "
+        "what is still in flight. With --interactive, sweep lists the "
+        "uncommitted files in each dirty worktree and asks before discarding "
+        "them. With --older-than, sweep also releases clean taken slots "
+        "whose lease is at least that old, keeping unmerged branches.",
+        epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
+        "then warmtree sweep --fetch --dry-run to see the plan, then "
+        "warmtree sweep --fetch",
     )
     sweep.add_argument(
         "--fetch",
         action="store_true",
         help="fetch origin first, so branches merged only upstream count",
+    )
+    sweep.add_argument(
+        "--detached",
+        action="store_true",
+        help="also remove idle, clean detached worktrees whose commit is merged "
+        "into base and that hold no work of their own",
+    )
+    sweep.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="change nothing; list what sweep would clean up, what needs you, "
+        "and what is still in flight",
     )
     sweep.add_argument(
         "-i",
@@ -216,12 +335,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sweep.add_argument(
         "--older-than",
-        help="release old clean slots, keeping unmerged branches (e.g. 7d)",
+        metavar="AGE",
+        help="release clean taken slots whose lease is at least AGE old "
+        "(e.g. 7d), keeping unmerged branches",
     )
     sweep.set_defaults(func=cmd_sweep)
 
     exec_cmd = commands.add_parser(
-        "exec", help="run a command inside the slot holding a branch"
+        "exec",
+        help="run a command inside the slot holding a branch",
+        description="Run COMMAND inside the taken slot holding BRANCH, with "
+        "WARMTREE_SLOT set to the slot number. Output streams through and "
+        "the exit code is the command's (127 when it is not found, 126 when "
+        "it is not executable). The command does not pin the slot: do not "
+        "release the branch while it is still running.",
+        epilog="example: warmtree exec fix/tests -- npm test",
     )
     exec_cmd.add_argument("branch", help="branch whose slot to run in")
     exec_cmd.add_argument(
@@ -231,10 +359,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     exec_cmd.set_defaults(func=cmd_exec)
 
-    remove = commands.add_parser("remove", help="delete slots")
-    remove.add_argument("names", nargs="*", metavar="SLOT", help="slots to delete")
+    remove = commands.add_parser(
+        "remove",
+        help="delete slots",
+        description="Delete the named slots, or every slot with --all, with "
+        "their worktree registrations and installed dependencies. Taken "
+        "slots, and adopted slots whose folder still lives outside the pool "
+        "directory, are refused without --force. So is a waiting slot "
+        "holding someone's work: a branch checked out by hand (it is marked "
+        "taken), a paused rebase or bisect, or commits on its detached HEAD. "
+        "So is a slot in a state this version does not know, written by a "
+        "newer warmtree or a fork.",
+    )
+    remove.add_argument(
+        "names", nargs="*", metavar="SLOT", help="slots to delete, e.g. slot-3"
+    )
     remove.add_argument("--all", action="store_true", help="delete every slot")
-    remove.add_argument("--force", action="store_true", help="delete taken slots too")
+    remove.add_argument(
+        "--force",
+        action="store_true",
+        help="also delete taken slots, waiting slots holding work, slots in a "
+        "state this version does not know, and adopted folders outside the "
+        "pool directory; their work is lost",
+    )
     remove.set_defaults(func=cmd_remove)
 
     refresh = commands.add_parser(
@@ -242,11 +389,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="move waiting slots to base, re-warm if lockfiles changed, "
         "and trim long-idle surplus",
         description="Bring waiting slots to the current base commit, "
-        "re-copy files, and re-run the warm commands where a lockfile "
+        "re-copy files (never writing outside the slot), and re-run the warm "
+        "commands where a lockfile "
         "hash changed. Also trims surplus ready slots that have sat "
         "unused longer than [pool] shrink_after (14d by default) back "
         "down to size. Runs automatically in the background per "
-        '[pool] refresh_every; both accept 30m/24h/7d forms or "off".',
+        '[pool] refresh_every; both accept 30m/24h/7d forms or "off". '
+        "Never resets or trims a waiting slot holding someone's work: one "
+        "with a branch checked out by hand is marked taken on that branch, "
+        "and one with a paused rebase or bisect, or commits on its detached "
+        "HEAD, is left alone. So is a slot folder that is no longer this "
+        "repo's worktree, and a missing one is skipped for doctor. A slot "
+        "that fails to reset or warm is marked stale and reported, and the "
+        "rest are still refreshed; the exit code is 1 if any slot failed. "
+        "Refuses, changing nothing, when the base branch does not exist.",
         epilog="example: a pool that tracks origin nightly, keeps 3 ready, "
         "and forgets burst slots after a week -- .warmtree.toml: "
         '[pool] size = 3, refresh_every = "24h", shrink_after = "7d"',
@@ -259,14 +415,32 @@ def build_parser() -> argparse.ArgumentParser:
     )
     refresh.set_defaults(func=cmd_refresh)
 
-    size = commands.add_parser("size", help="show or change how many slots to keep")
+    size = commands.add_parser(
+        "size",
+        help="show or change how many slots to keep",
+        description="With no argument, print the configured size and a count "
+        f"of slots by state. With N, write size = N into {CONFIG_NAME} "
+        "(comments and other keys are kept) and grow or shrink the pool to "
+        "match. Growing warms the new slots before returning. Shrinking "
+        "removes only waiting (ready or stale) slots; taken slots never count "
+        "against size, and a waiting slot holding someone's work is kept, as "
+        "refresh keeps it.",
+    )
     size.add_argument(
-        "size", nargs="?", type=int, help="new size; grows or shrinks the pool to match"
+        "size",
+        nargs="?",
+        type=int,
+        metavar="N",
+        help="new size; grows or shrinks the pool to match",
     )
     size.set_defaults(func=cmd_size)
 
     which = commands.add_parser(
-        "which", help="name the slot the current directory is in"
+        "which",
+        help="name the slot the current directory is in",
+        description="If the current directory is inside a slot, print "
+        "'slot-N <state> <branch>' and exit 0. Otherwise print 'not inside a "
+        "warmtree slot' on stderr and exit 1.",
     )
     which.set_defaults(func=cmd_which)
 
@@ -283,17 +457,40 @@ def build_parser() -> argparse.ArgumentParser:
     path_cmd.add_argument("branch", help="branch to look up")
     path_cmd.set_defaults(func=cmd_path)
 
-    status = commands.add_parser("status", help="show every slot")
-    status.add_argument("--json", action="store_true", help="print JSON for agents")
+    status = commands.add_parser(
+        "status",
+        help="show every slot",
+        description="Print a table of every slot: name, state, branch, age, "
+        "last warm, and path. States: ready (warm, free to take), taken (a "
+        "branch is checked out), warming (run commands executing), stale "
+        "(the last warm or reset failed; refresh retries it).",
+    )
     status.add_argument(
-        "--du", action="store_true", help="measure and show disk usage per slot"
+        "--json",
+        action="store_true",
+        help="print a JSON list of slots for scripts and agents (name, path, "
+        "state, branch, created, warmed, lockfiles, lease_pid, lease_since, "
+        "released, parked)",
+    )
+    status.add_argument(
+        "--du",
+        action="store_true",
+        help="measure disk usage per slot and in total; adds du_bytes to --json",
     )
     status.set_defaults(func=cmd_status)
 
     doctor = commands.add_parser(
-        "doctor", help="check the pool for drift between state, git, and disk"
+        "doctor",
+        help="check the pool for drift between state, git, and disk",
+        description="Report drift between the pool's state.json, git, and "
+        "the filesystem: slot directories that are gone or replaced, lost "
+        "worktree registrations, slots stuck warming, waiting (ready or "
+        "stale) slots with a branch checked out, and stray directories in "
+        "the pool. Exits 1 while any finding is left unfixed.",
     )
-    doctor.add_argument("--fix", action="store_true", help="apply the safe repairs")
+    doctor.add_argument(
+        "--fix", action="store_true", help="apply the safe repairs and say which"
+    )
     doctor.set_defaults(func=cmd_doctor)
 
     return parser
@@ -516,11 +713,15 @@ def cmd_take(args: argparse.Namespace) -> int:
 
 
 def cmd_release(args: argparse.Namespace) -> int:
-    slot, branch_deleted = _pool().release(
+    pool = _pool()
+    slot, branch_deleted = pool.release(
         args.branch, keep_branch=args.keep_branch, force=args.force
     )
     if not branch_deleted and not args.keep_branch:
-        note(f"kept branch {args.branch}: it has commits that are not merged")
+        if args.branch == pool.base():
+            note(f"kept branch {args.branch}: it is the base branch")
+        else:
+            note(f"kept branch {args.branch}: it has commits that are not merged")
     if args.json:
         print(
             json.dumps(
@@ -563,22 +764,80 @@ def _confirm_sweep_discard(path: Path, branch: str, changes: str) -> bool:
         return False
 
 
+SWEEP_GROUPS = (
+    ("clean", "would clean up:"),
+    ("needs-you", "needs you:"),
+    ("with-detached", "removable with --detached:"),
+    ("in-flight", "still in flight:"),
+)
+SWEEP_VERBS = {"released": "release", "folded": "fold", "removed": "remove"}
+
+
+def print_sweep_plan(results: list) -> None:
+    for group, heading in SWEEP_GROUPS:
+        items = [item for item in results if item.group == group]
+        if not items:
+            continue
+        print(heading)
+        for item in items:
+            held = item.held
+            if group == "clean":
+                line = f"  {SWEEP_VERBS[item.action]} {item.name} ({held})"
+                if item.reason not in ("merged", "detached, merged"):
+                    line += f": {item.reason}"  # a squash merge or a nested tree
+                print(line)
+            else:
+                print(f"  {item.name} ({held}): {item.reason}")
+        if group == "in-flight" and any(i.reason == "not merged" for i in items):
+            print(
+                "  (squash-merged branches show here when the squash was "
+                "edited while merging, or when the worktree is not a slot; "
+                "release those yourself once you confirm)"
+            )
+    if not results:
+        print("nothing to sweep")
+    print("dry run: nothing changed")
+
+
 def cmd_sweep(args: argparse.Namespace) -> int:
     results = _pool().sweep(
         fetch=args.fetch,
+        detached=args.detached,
+        dry_run=args.dry_run,
         older_than=args.older_than,
         confirm_discard=_confirm_sweep_discard if args.interactive else None,
     )
+    if args.dry_run:
+        print_sweep_plan(results)
+        return 0
     folded = 0
+    removed = 0
     for item in results:
         if item.action in ("released", "folded"):
             folded += 1
-            print(f"{item.action}: {item.name} ({item.branch}): {item.reason}")
+            line = f"{item.action}: {item.name} ({item.held})"
+            if item.reason != "merged":
+                line += f": {item.reason}"  # a squash merge; the branch stays
+            print(line)
+        elif item.action == "removed":
+            removed += 1
+            print(f"removed: {item.name} ({item.reason})")
         elif item.action == "skipped":
-            note(f"skipped {item.name} ({item.branch}): {item.reason}")
+            note(f"skipped {item.name} ({item.held}): {item.reason}")
+        elif item.action == "kept" and (
+            item.reason.startswith("detached HEAD, merged")
+            or item.reason.startswith("nested in ")
+            or ", but nested worktree " in item.reason
+        ):
+            note(f"kept {item.name}: {item.reason}")
     kept = sum(1 for item in results if item.action == "kept")
     skipped = sum(1 for item in results if item.action == "skipped")
-    print(f"swept {folded} into the pool; kept {kept} in flight; skipped {skipped}")
+    tally = f"swept {folded} into the pool"
+    if removed:
+        tally += f"; removed {removed}"
+    print(f"{tally}; kept {kept} in flight; skipped {skipped}")
+    if any(item.group in ("needs-you", "with-detached") for item in results):
+        note("to see what sweep left and why: warmtree sweep --dry-run")
     return 0
 
 
@@ -628,11 +887,17 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     if not results:
         print("nothing to refresh")
         return 0
+    failed = False
     for result in results:
+        if result.error is not None:
+            fail(f"{result.slot.name}: {result.error}")
+            note(f"{result.slot.name} is marked stale; `warmtree refresh` retries it")
+            failed = True
+            continue
         base = "moved to base" if result.moved else "at base"
         warmth = "re-warmed" if result.rewarmed else "still warm"
         print(f"{result.slot.name}: {base}, {warmth}")
-    return 0
+    return 1 if failed else 0
 
 
 def cmd_size(args: argparse.Namespace) -> int:
@@ -693,7 +958,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     if args.json:
         items = []
         for slot in slots:
-            item = slot.to_dict()
+            item = slot.known_dict()
             if sizes is not None:
                 item["du_bytes"] = sizes[slot.name]
             items.append(item)

@@ -81,6 +81,7 @@ def test_status_on_empty_pool_is_empty(repo: Path):
 
 def test_max_slots_caps_fill_and_cold_take(repo: Path):
     import pytest
+
     from warmtree.pool import PoolError
 
     pool = Pool(repo, Config(size=3, max_slots=1))

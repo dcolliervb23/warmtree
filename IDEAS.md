@@ -24,7 +24,9 @@ Append here instead of expanding DESIGN.md.
   a fan-out; relative syntax removes the round trip.
 - **Autogrow on cold take, with a cap.** A config like `autogrow = 2` bumping
   size whenever take falls back cold only ever ratchets up, each step costing
-  a full node_modules on disk. Needs `max_size`, and shrinking back toward
+  a full node_modules on disk. Needs `max_slots` (PR #23's name for the cap
+  on total managed slots — better than `max_size`, which reads as a cap on
+  the `size` setting), and shrinking back toward
   the configured size edges into daemon territory. Cold fallback plus the
   skill telling agents to grow before fanning out covers most of it today.
 - **Reflink spike results (2026-09-13, spike/reflink branch).** Measured on
@@ -53,3 +55,93 @@ Append here instead of expanding DESIGN.md.
   (config key vs `git clean -ndX`), Windows story (ReFS block cloning is
   rare on dev machines), and whether release-deletes-clone should retire
   reset-on-release entirely once the template path exists.
+- **Fold detached checkouts instead of removing them.** `sweep --detached`
+  (2026-11) removes clean detached worktrees whose HEAD is an ancestor of
+  base. A fold variant could register such a tree directly as a ready slot:
+  next slot name, move the folder into the pool dir, `reset_to_detached` on
+  base, record no lockfile hashes so the next refresh re-warms it. Decided
+  against for now: validation checkouts are stale, so the recycled state
+  needs a full re-warm anyway and remove-plus-fill lands in the same place.
+  Do not teach `adopt` a branchless path; taken slots keep their branch
+  invariant. Revisit only on real demand.
+- **Hidden edits are invisible to `sweep --detached` (known gap, left alone).**
+  An edit to a tracked file hidden with `git update-index --skip-worktree`
+  or `--assume-unchanged` does not show in `git status`, so a merged, idle
+  detached worktree holding one looks clean and is removed with the edit.
+  Found by the adversarial review of #24 (2026-11). Not guarded: hiding a
+  change from git is deliberate, and the obvious check (any `S` or
+  lowercase entry in `git ls-files -v`) would keep every sparse checkout,
+  since sparse checkout marks its excluded files skip-worktree. A real fix
+  would have to tell sparse-checkout's marks from hand-set ones. Revisit
+  only on real demand.
+- **Uncommitted edits in a detached waiting slot are still reset (known gap,
+  left alone).** `refresh`, shrinking, and `remove` keep a waiting slot with
+  a branch checked out by hand, a paused rebase or bisect, or commits on its
+  detached HEAD. A slot edited while still detached, with nothing committed
+  and no operation paused, is reset or removed as before. Found by the
+  reviews of #26 and #27 (2026-11). Not guarded:
+  warm commands can leave tracked files modified (an install rewriting its
+  lockfile), so a dirty detached slot does not prove someone worked there,
+  and keeping every one would stop the pool recycling. A real fix would
+  record the tree's state after warming and compare. Revisit on real demand.
+- **A slot replaced by another folder cannot be dropped from state (known
+  gap).** When a slot's folder is replaced by something that is not our
+  worktree, `remove --force` fails because git refuses to remove it, and
+  `doctor` only reports it. The entry stays in state, counts toward `size`,
+  and keeps the pool one short. Found by the review of #27 (2026-11). The
+  folder itself is never harmed. A fix would let `doctor --fix` drop such an
+  entry without touching the folder. Revisit on real demand.
+- **Downgrading after an upgrade crashes on state (known gap).** v0.9.0's
+  `Slot.from_dict` passes every key to the dataclass, so once a newer
+  version writes a field it lacks (`parked`), v0.9.0 fails with TypeError on
+  every command that reads state. This bites anyone running two installed
+  versions against one pool. Found by the third review of #27 (2026-11).
+  Fixed going forward: `from_dict` now keeps unknown keys aside and
+  `to_dict` writes them back, so later versions load state from newer
+  versions and forks without losing their fields. Nothing can repair the
+  versions already released. Still not handled: unknown top-level keys
+  are dropped and a newer `version` is written back as 1; and an unknown
+  slot `state` counts as waiting, so `fill` may build one slot too few and
+  `trim` may count one more surplus (`remove` refuses such a slot without
+  `--force`). Kept fields are never updated by an older version, so any
+  field a newer version adds must be safe to read stale. Found by the
+  review of #32 (2026-11).
+- **Refresh and fill failures left alone after #33 (known gaps).** #33 made
+  `refresh` mark a slot stale and go on when its reset or warm fails. Still
+  not handled: an `OSError` in that stretch (an unreadable lockfile, the
+  slot folder deleted between the check and the reset) aborts the pass and
+  leaves the slot `warming`, as an interrupt does; the reclaim change for
+  slots whose warm died covers both. And `fill` (with `size N` growing)
+  still stops at the first slot whose warm fails, so the rest are created
+  by the next `fill`. Found by the review of #33 (2026-12).
+- **Sweep gaps found reviewing PR #30 (left alone, all keep rather than
+  delete, except the first).**
+  - A hand-made file inside a wholly ignored rebuildable folder (`build/.env`
+    with `build/` ignored) shows only as `!! build/`, so the `--detached` and
+    nested-tree checks treat it as rebuildable and remove it. Older than #30;
+    #30 applies the check in default sweep for nested trees. Fix by walking
+    rebuildable folders for files that are not build output, or narrow the
+    README's "an `.env`, even inside `build/`" promise.
+  - The dry run predicts "skipped: uncommitted changes" for a merged slot
+    whose removable nested tree sits in a folder the repo does not ignore;
+    the real run removes the tree first and then releases the slot.
+  - Squash detection misses a branch named like a top-level path (`docs`:
+    "ambiguous argument") and single-file branches under `log.follow=true`.
+    Pass `refs/heads/<branch>` and `-c log.follow=false`.
+  - Three squash tests pass without the flag they name (`-U0`,
+    `--full-index`, `--no-ext-diff`/`--no-textconv`), and `--no-renames` has
+    no test.
+  - Round 2 leftovers, all keeping rather than deleting:
+    - After `git branch -m` in a slot, release's "check out <old> again"
+      advice names a branch that no longer exists; only `--force` gets out.
+      Doctor could re-point a taken slot to its checked-out branch.
+    - A tree nested in slot B, itself inside slot A, is reported by both
+      passes and keeps both slots. Give each tree to its deepest slot.
+    - A `logs/HEAD` line with fewer than two fields raises ValueError and
+      aborts sweep. Git never writes one; treat it as touched.
+    - In reftable repositories (git 2.45+) there is no `logs/HEAD`, so
+      nested trees never qualify for removal.
+    - `sweep --dry-run` can write unreachable tree objects through
+      `merge-tree --write-tree`; gc removes them.
+    - `test_a_commit_whose_creation_entry_expired_is_not_untouched` passes
+      through the moved-HEAD check, not the first-entry check it names.

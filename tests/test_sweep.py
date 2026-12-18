@@ -1,9 +1,9 @@
 """`sweep` folds finished work — slots and hand-made worktrees — into the pool."""
 
+import os
 import shutil
+import time
 from pathlib import Path
-
-import pytest
 
 from tests.conftest import git as run_git
 from warmtree import git
@@ -89,10 +89,7 @@ def test_sweep_skips_dirty_merged_worktrees(repo: Path):
     assert path.exists()
 
 
-@pytest.mark.parametrize("squash", [False, True])
-def test_sweep_counts_branches_merged_only_upstream(
-    repo: Path, tmp_path: Path, squash: bool
-):
+def test_sweep_counts_branches_merged_only_upstream(repo: Path, tmp_path: Path):
     # Local main is stale; the branch merged on origin only. --fetch makes
     # origin/main the yardstick, so the fold still happens.
     clone = tmp_path / "clone"
@@ -108,10 +105,7 @@ def test_sweep_counts_branches_merged_only_upstream(
     # even after the merge lands upstream. Sweep's certificate must finish
     # the deletion anyway.
     run_git("push", "-q", "origin", "upstream-done", cwd=wt)
-    if squash:
-        squash_into_main(repo, "upstream-done")
-    else:
-        merge_into_main(repo, "upstream-done")  # merged on origin; clone unaware
+    merge_into_main(repo, "upstream-done")  # merged on origin; clone unaware
 
     pool = Pool(clone, Config(size=0))
     results = pool.sweep(fetch=True)
@@ -119,7 +113,7 @@ def test_sweep_counts_branches_merged_only_upstream(
     [item] = [r for r in results if r.branch == "upstream-done"]
     assert item.action == "folded"
     assert not wt.exists()
-    assert git.branch_exists(clone, "upstream-done") == squash
+    assert not git.branch_exists(clone, "upstream-done")
 
 
 def test_sweep_never_releases_a_replaced_slot_directory(repo: Path):
@@ -144,343 +138,418 @@ def test_sweep_never_releases_a_replaced_slot_directory(repo: Path):
     assert (foreign / "precious.txt").exists()  # untouched
 
 
-def squash_into_main(repo: Path, branch: str) -> None:
-    run_git("merge", "--squash", branch, cwd=repo)
-    run_git("commit", "-q", "-m", "squash merge", cwd=repo)
+def idle(path: Path, days: int = 30) -> None:
+    """Backdate the worktree's HEAD files so it looks untouched for days."""
+    git_dir = Path(run_git("rev-parse", "--absolute-git-dir", cwd=path))
+    then = time.time() - days * 86400
+    for name in ("HEAD", "logs/HEAD"):
+        if (git_dir / name).exists():
+            os.utime(git_dir / name, (then, then))
 
 
-def test_sweep_releases_multi_commit_squash_and_keeps_branch(repo: Path):
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take("squashed")
-    path = Path(slot.path)
-    for i in range(2):
-        (path / "work.txt").write_text(f"work {i}\n")
-        run_git("add", ".", cwd=path)
-        run_git("commit", "-q", "-m", f"work {i}", cwd=path)
-    tip = git.rev_parse(repo, "squashed")
-    squash_into_main(repo, "squashed")
-    # Later main edits do not hide the historical squash patch.
-    (repo / "work.txt").write_text("later edit\n")
+def detached_at(
+    repo: Path, ref: str, name: str = "wt-detached", untouched: bool = True
+) -> Path:
+    path = repo.parent / name
+    run_git("worktree", "add", "-q", "--detach", str(path), ref, cwd=repo)
+    if untouched:
+        idle(path)
+    return path
+
+
+def older_commit(repo: Path) -> str:
+    """A commit on main that is no longer its tip."""
+    first = git.rev_parse(repo, "main")
+    (repo / "later.txt").write_text("later\n")
     run_git("add", ".", cwd=repo)
     run_git("commit", "-q", "-m", "later", cwd=repo)
-    assert not git.is_ancestor(repo, "squashed", "main")
-
-    [item] = pool.sweep()
-
-    assert item.action == "released"
-    assert item.reason == "squash merged; branch kept"
-    assert pool.status()[0].state == "ready"
-    assert git.rev_parse(repo, "squashed") == tip
+    return first
 
 
-def test_sweep_folds_squash_merged_handmade_worktree(repo: Path):
-    path = hand_made(repo, "squashed", merged=False)
-    squash_into_main(repo, "squashed")
-    pool = Pool(repo, Config(size=0))
-    [item] = pool.sweep()
-    assert item.action == "folded"
+def test_sweep_removes_merged_detached_worktree_with_flag(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == ("removed", "detached, merged")
     assert not path.exists()
-    assert git.branch_exists(repo, "squashed")
 
 
-def test_sweep_keeps_new_commits_after_squash(repo: Path):
-    path = hand_made(repo, "squashed", merged=False)
-    squash_into_main(repo, "squashed")
-    (path / "extra.txt").write_text("not shipped\n")
-    run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "extra", cwd=path)
+def test_sweep_hints_at_detached_flag_without_it(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+
     [item] = Pool(repo, Config(size=0)).sweep()
+
     assert item.action == "kept"
+    assert item.reason == (
+        "detached HEAD, merged into base (sweep --detached removes it)"
+    )
     assert path.exists()
 
 
-def test_sweep_skips_dirty_squash_merged_slot(repo: Path):
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take("squashed")
-    path = Path(slot.path)
+def test_sweep_keeps_unmerged_detached_worktree(repo: Path):
+    hand_made(repo, "wip", merged=False)
+    path = detached_at(repo, "wip", name="wt-val")
+
+    results = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    [item] = [r for r in results if r.name == str(path)]
+    assert (item.action, item.reason) == ("kept", "detached HEAD")
+    assert path.exists()
+
+
+def test_sweep_keeps_dirty_merged_detached_worktree(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+    (path / "scratch.txt").write_text("notes\n")
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == (
+        "kept",
+        "detached HEAD, merged, but has uncommitted changes",
+    )
+    assert path.exists()
+
+
+def test_sweep_keeps_detached_worktree_mid_bisect(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+    run_git("bisect", "start", cwd=path)
+    idle(path)
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == (
+        "kept",
+        "detached HEAD, merged, but a bisect is in progress",
+    )
+    assert path.exists()
+
+
+def test_sweep_keeps_detached_worktree_with_stranded_commits(repo: Path):
+    # Work committed on the detached HEAD, then left behind by checking out
+    # a merged commit, lives only in this worktree's HEAD history.
+    older = older_commit(repo)
+    path = detached_at(repo, older)
     (path / "work.txt").write_text("work\n")
     run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "work", cwd=path)
-    squash_into_main(repo, "squashed")
-    (path / "untracked.txt").write_text("keep me\n")
-    [item] = pool.sweep()
-    assert item.action == "skipped"
-    assert "uncommitted changes" in item.reason
-    assert pool.taken("squashed").state == "taken"
-    assert (path / "untracked.txt").read_text() == "keep me\n"
+    run_git("commit", "-q", "-m", "local only", cwd=path)
+    run_git("checkout", "-q", "--detach", older, cwd=path)
+    idle(path)
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == (
+        "kept",
+        "detached HEAD, merged, but has commits no branch or tag holds",
+    )
+    assert path.exists()
 
 
-def test_squash_match_preserves_whitespace(repo: Path):
-    path = hand_made(repo, "spaces", merged=False)
-    (path / "README.md").write_text("    hello\n")
-    run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "indent", cwd=path)
-    squash_into_main(repo, "spaces")
-    (path / "README.md").write_text("        hello\n")
-    run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "more indent", cwd=path)
-    assert not git.is_squash_merged(repo, "spaces", "main", {})
+def test_sweep_keeps_detached_worktree_used_recently(repo: Path):
+    path = detached_at(repo, older_commit(repo), untouched=False)
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == (
+        "kept",
+        "detached HEAD, merged, but was used within the last 14 days",
+    )
+    assert path.exists()
 
 
-def test_empty_net_patch_is_not_squash_proof(repo: Path):
-    path = hand_made(repo, "undone", merged=False)
-    run_git("revert", "--no-edit", "HEAD", cwd=path)
-    assert not git.is_squash_merged(repo, "undone", "main", {})
+def ignoring(repo: Path, patterns: str) -> str:
+    """Commit a .gitignore on main; return that commit, no longer the tip."""
+    (repo / ".gitignore").write_text(patterns)
+    run_git("add", ".gitignore", cwd=repo)
+    run_git("commit", "-q", "-m", "ignore", cwd=repo)
+    return older_commit(repo)
 
 
-@pytest.mark.parametrize(
-    "answer", ["y\n", "yes\n", "YES\n", "n\n", "\n", "", "maybe\n"]
-)
-def test_interactive_sweep_lists_files_and_requires_explicit_yes(
+def test_sweep_keeps_detached_worktree_with_unrecognized_ignored_files(repo: Path):
+    path = detached_at(repo, ignoring(repo, ".env\nnode_modules/\n"))
+    (path / ".env").write_text("SECRET=1\n")
+    (path / "node_modules").mkdir()
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == (
+        "kept",
+        "detached HEAD, merged, but holds ignored files sweep cannot rebuild: .env",
+    )
+    assert (path / ".env").exists()
+
+
+def test_sweep_names_at_most_three_ignored_files(repo: Path):
+    path = detached_at(repo, ignoring(repo, "*.local\n"))
+    for name in ("a", "b", "c", "d", "e"):
+        (path / f"{name}.local").write_text("x\n")
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert item.reason.endswith(": a.local, b.local, c.local and 2 more")
+
+
+def test_sweep_removes_detached_worktree_with_only_rebuildable_ignored_files(
     repo: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    answer: str,
 ):
-    import io
+    path = detached_at(repo, ignoring(repo, "node_modules/\n__pycache__/\n"))
+    (path / "node_modules" / "left-pad").mkdir(parents=True)
+    (path / "node_modules" / "left-pad" / "index.js").write_text("x\n")
+    (path / "pkg" / "node_modules").mkdir(parents=True)
+    (path / "pkg" / "node_modules" / "x.js").write_text("x\n")
+    (path / "src" / "__pycache__").mkdir(parents=True)
+    (path / "src" / "__pycache__" / "m.pyc").write_text("x\n")
 
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert item.action == "removed"
+    assert not path.exists()
+
+
+def test_sweep_hint_skips_trees_the_flag_would_keep(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+    (path / "scratch.txt").write_text("notes\n")
+
+    [item] = Pool(repo, Config(size=0)).sweep()
+
+    assert "sweep --detached" not in item.reason
+    assert item.reason == "detached HEAD, merged, but has uncommitted changes"
+
+
+def test_cli_sweep_explains_why_a_merged_detached_tree_stayed(
+    repo: Path, capsys, monkeypatch
+):
     from warmtree.cli import main
 
-    (repo / "deleted.txt").write_text("tracked content\n")
-    run_git("add", ".", cwd=repo)
-    run_git("commit", "-q", "-m", "tracked file", cwd=repo)
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take("done")  # Already reachable from main.
-    path = Path(slot.path)
-    (repo / ".git/info/exclude").write_text("cache/\n")
-    (path / "cache").mkdir()
-    (path / "cache/dependency.txt").write_text("keep installed files\n")
-    (path / "README.md").write_text("local edit\n")
-    (path / "deleted.txt").unlink()
-    (path / "staged.txt").write_text("staged work\n")
-    run_git("add", "staged.txt", cwd=path)
-    (path / "test-data").mkdir()
-    (path / "test-data/temporary.json").write_text("{}\n")
+    detached_at(repo, older_commit(repo), untouched=False)
     monkeypatch.chdir(repo)
-    monkeypatch.setattr("sys.stdin", io.StringIO(answer))
 
-    assert main(["sweep", "--interactive"]) == 0
-
-    output = capsys.readouterr()
-    assert str(path) in output.err
-    assert "done" in output.err
-    assert " M README.md" in output.err
-    assert "A  staged.txt" in output.err
-    assert " D deleted.txt" in output.err
-    assert "?? test-data/temporary.json" in output.err
-    assert "cache/dependency.txt" not in output.err
-    assert "[y/N]" in output.err
-    assert (path / "cache/dependency.txt").read_text() == "keep installed files\n"
-    if answer.strip().lower() in {"y", "yes"}:
-        assert pool.status()[0].state == "ready"
-        assert (path / "README.md").read_text() == "hello\n"
-        assert (path / "deleted.txt").read_text() == "tracked content\n"
-        assert not (path / "staged.txt").exists()
-        assert not (path / "test-data").exists()
-    else:
-        assert pool.taken("done").state == "taken"
-        assert (path / "README.md").read_text() == "local edit\n"
-        assert not (path / "deleted.txt").exists()
-        assert (path / "staged.txt").exists()
-        assert (path / "test-data/temporary.json").exists()
+    assert main(["sweep", "--detached"]) == 0
+    assert "was used within the last 14 days" in capsys.readouterr().err
 
 
-def test_interactive_sweep_does_not_override_live_lease(repo: Path):
-    import os
+def test_sweep_removes_detached_at_base_tip(repo: Path):
+    path = detached_at(repo, "main")
 
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert item.action == "removed"
+    assert not path.exists()
+
+
+def test_sweep_never_touches_pool_slots(repo: Path):
     pool = Pool(repo, Config(size=1))
     pool.fill()
-    slot, _ = pool.take("done")
-    path = Path(slot.path)
-    (path / "precious.txt").write_text("still working\n")
-    pool._update_slot(slot.name, lease_pid=os.getpid())
 
-    def never_prompt(*args):
-        pytest.fail("must check the lease before asking to discard files")
-
-    [item] = pool.sweep(confirm_discard=never_prompt)
-    assert item.action == "skipped"
-    assert "held by process" in item.reason
-    assert (path / "precious.txt").exists()
-
-
-def test_interactive_sweep_does_not_prompt_for_unmerged_or_clean_work(repo: Path):
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    pool.take("clean-done")
-    path = hand_made(repo, "unfinished", merged=False)
-    (path / "untracked.txt").write_text("keep\n")
-
-    def never_prompt(*args):
-        pytest.fail("only prompt for dirty merged work")
-
-    results = {r.branch: r for r in pool.sweep(confirm_discard=never_prompt)}
-    assert results["clean-done"].action == "released"
-    assert results["unfinished"].action == "kept"
-    assert (path / "untracked.txt").exists()
-
-
-@pytest.mark.parametrize("approve", [False, True])
-def test_interactive_sweep_dirty_handmade_worktree(repo: Path, approve: bool):
-    path = hand_made(repo, "done", merged=True)
-    (path / "untracked.txt").write_text("test data\n")
-    pool = Pool(repo, Config(size=0))
-    calls = []
-
-    def confirm(path, branch, changes):
-        calls.append((path, branch, changes))
-        return approve
-
-    [item] = pool.sweep(confirm_discard=confirm)
-    assert len(calls) == 1
-    assert calls[0][0] == path
-    assert "untracked.txt" in calls[0][2]
-    if approve:
-        assert item.action == "folded"
-        assert not path.exists()
-        assert pool.status()[0].state == "ready"
-    else:
-        assert item.action == "skipped"
-        assert (path / "untracked.txt").exists()
-        assert pool.status() == []
-
-
-def test_interactive_sweep_prompts_separately_for_each_slot(repo: Path):
-    pool = Pool(repo, Config(size=2))
-    pool.fill()
-    first, _ = pool.take("first")
-    second, _ = pool.take("second")
-    for slot in (first, second):
-        (Path(slot.path) / "temporary.txt").write_text("test data\n")
-    answers = iter([False, True])
-    calls = []
-
-    def confirm(path, branch, changes):
-        calls.append(branch)
-        return next(answers)
-
-    results = pool.sweep(confirm_discard=confirm)
-    assert len(calls) == 2
-    assert [r.action for r in results] == ["skipped", "released"]
-    paths = {slot.branch: Path(slot.path) for slot in (first, second)}
-    assert (paths[calls[0]] / "temporary.txt").exists()
-    assert not (paths[calls[1]] / "temporary.txt").exists()
-
-
-def test_sweep_old_unmerged_preserves_branch(repo: Path):
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take("old-work")
-    path = Path(slot.path)
-    (path / "work.txt").write_text("work")
-    run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "work", cwd=path)
-    pool._update_slot(slot.name, lease_since="2000-01-01T00:00:00+00:00")
-    assert pool.sweep()[0].action == "kept"
-    assert pool.sweep(older_than="7d")[0].action == "released"
-    assert git.branch_exists(repo, "old-work")
-
-
-def test_sweep_follows_a_branch_renamed_inside_the_slot(repo: Path):
-    pool = Pool(repo, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take("scratch-name")
-    path = Path(slot.path)
-    run_git("branch", "-m", "real-name", cwd=path)
-    (path / "f.txt").write_text("x\n")
-    run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "work", cwd=path)
-    merge_into_main(repo, "real-name")
-
-    [item] = pool.sweep()
-
-    assert item.branch == "real-name"
-    assert item.action == "released"
+    assert pool.sweep(detached=True) == []
     assert pool.status()[0].state == "ready"
 
 
-def pushed_clone(repo: Path, tmp_path: Path, branch: str) -> tuple[Path, Path]:
-    """A clone with a slot whose branch was pushed with an upstream."""
+def test_sweep_survives_a_worktree_whose_directory_vanished(repo: Path):
+    path = hand_made(repo, "ghost", merged=False)
+    shutil.rmtree(path)
+
+    results = Pool(repo, Config(size=0)).sweep()
+
+    assert all(r.action != "removed" for r in results)
+
+
+def test_sweep_detached_counts_upstream_merges_with_fetch(repo: Path, tmp_path: Path):
+    # Local main in the clone is stale; the commit is merged on origin only,
+    # so removal must measure against origin/main, not local main.
     clone = tmp_path / "clone"
     run_git("clone", "-q", str(repo), str(clone), cwd=tmp_path)
     run_git("config", "user.email", "t@t", cwd=clone)
     run_git("config", "user.name", "t", cwd=clone)
-    pool = Pool(clone, Config(size=1))
-    pool.fill()
-    slot, _ = pool.take(branch)
-    path = Path(slot.path)
-    (path / "f.txt").write_text("x\n")
+    wt = clone.parent / "wt-upstream"
+    run_git("worktree", "add", "-q", "-b", "upstream-done", str(wt), cwd=clone)
+    (wt / "u.txt").write_text("u\n")
+    run_git("add", ".", cwd=wt)
+    run_git("commit", "-q", "-m", "u", cwd=wt)
+    run_git("push", "-q", "origin", "upstream-done", cwd=wt)
+    merge_into_main(repo, "upstream-done")  # merged on origin; clone unaware
+    val = detached_at(clone, "upstream-done", name="wt-val")
+
+    results = Pool(clone, Config(size=0)).sweep(fetch=True, detached=True)
+
+    [item] = [r for r in results if r.name == str(val)]
+    assert item.action == "removed"
+    assert not val.exists()
+
+
+def test_sweep_reports_a_failed_removal_and_continues(repo: Path, monkeypatch):
+    path = detached_at(repo, older_commit(repo))
+
+    def refuse(repo_root: Path, target: Path) -> None:
+        raise git.GitError("boom")
+
+    monkeypatch.setattr(git, "worktree_remove", refuse)
+
+    [item] = Pool(repo, Config(size=0)).sweep(detached=True)
+
+    assert (item.action, item.reason) == ("skipped", "boom")
+    assert path.exists()
+
+
+def test_cli_sweep_prints_removed_and_hint(repo: Path, capsys, monkeypatch):
+    from warmtree.cli import main
+
+    detached_at(repo, older_commit(repo))
+    monkeypatch.chdir(repo)
+
+    assert main(["sweep"]) == 0
+    assert "sweep --detached removes it" in capsys.readouterr().err
+
+    assert main(["sweep", "--detached"]) == 0
+    out = capsys.readouterr().out
+    assert "removed: " in out
+    assert "(detached, merged)" in out
+    assert "removed 1" in out
+
+
+def test_sweep_detached_never_removes_an_orphaned_pool_slot(repo: Path):
+    # state.json lost: the slot is no longer in `known`, but it still lives
+    # in the pool directory and must not be swept away.
+    pool = Pool(repo, Config(size=1))
+    [slot] = pool.fill()
+    pool.state_path.unlink()
+    idle(Path(slot.path))  # so only the pool-directory guard can keep it
+
+    results = pool.sweep(detached=True)
+
+    assert all(r.action != "removed" for r in results)
+    assert Path(slot.path).is_dir()
+
+
+def test_cli_sweep_reports_failed_removal_without_none(repo: Path, capsys, monkeypatch):
+    from warmtree.cli import main
+
+    detached_at(repo, older_commit(repo))
+    monkeypatch.chdir(repo)
+
+    def refuse(repo_root: Path, target: Path) -> None:
+        raise git.GitError("boom")
+
+    monkeypatch.setattr(git, "worktree_remove", refuse)
+
+    assert main(["sweep", "--detached"]) == 0
+    err = capsys.readouterr().err
+    assert "(detached): boom" in err
+    assert "None" not in err
+
+
+def kept_reason(repo: Path, path: Path) -> str:
+    results = Pool(repo, Config(size=0)).sweep(detached=True)
+    [item] = [r for r in results if r.name == str(path)]
+    assert item.action == "kept", item
+    assert path.exists()
+    return item.reason
+
+
+def test_sweep_keeps_ignored_file_inside_a_rebuildable_named_folder(repo: Path):
+    # build/ here is tracked source, not output: only an ignored build/
+    # folder as a whole is rebuildable.
+    (repo / "build").mkdir()
+    (repo / "build" / "run.sh").write_text("echo hi\n")
+    run_git("add", "build", cwd=repo)
+    path = detached_at(repo, ignoring(repo, ".env\n"))
+    (path / "build" / ".env").write_text("SECRET=1\n")
+
+    assert kept_reason(repo, path) == (
+        "detached HEAD, merged, but holds ignored files sweep cannot rebuild: "
+        "build/.env"
+    )
+
+
+def test_sweep_keeps_a_nested_repository_inside_a_rebuildable_folder(repo: Path):
+    path = detached_at(repo, ignoring(repo, "vendor/\n"))
+    lib = path / "vendor" / "lib"
+    lib.mkdir(parents=True)
+    run_git("init", "-q", cwd=lib)
+
+    assert kept_reason(repo, path) == (
+        "detached HEAD, merged, but contains a nested git repository: vendor/lib"
+    )
+
+
+def test_sweep_keeps_a_detached_worktree_with_a_submodule(repo: Path, tmp_path: Path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    run_git("init", "-q", "-b", "main", cwd=sub)
+    run_git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-q",
+        "--allow-empty",
+        "-m",
+        "s",
+        cwd=sub,
+    )
+    allow = ("-c", "protocol.file.allow=always")
+    run_git(*allow, "submodule", "add", "-q", str(sub), "sub", cwd=repo)
+    run_git("commit", "-q", "-m", "add sub", cwd=repo)
+    path = detached_at(repo, older_commit(repo), untouched=False)
+    run_git(*allow, "submodule", "update", "-q", "--init", cwd=path)
+    idle(path)
+
+    assert kept_reason(repo, path) == (
+        "detached HEAD, merged, but contains a nested git repository: sub"
+    )
+
+
+def test_sweep_does_not_crash_when_untracked_files_are_hidden(repo: Path):
+    run_git("config", "status.showUntrackedFiles", "no", cwd=repo)
+    path = detached_at(repo, older_commit(repo))
+    (path / "notes.txt").write_text("notes\n")
+
+    assert kept_reason(repo, path) == (
+        "detached HEAD, merged, but has uncommitted changes"
+    )
+
+
+def test_sweep_keeps_a_locked_detached_worktree(repo: Path):
+    path = detached_at(repo, older_commit(repo))
+    run_git("worktree", "lock", str(path), cwd=repo)
+
+    assert kept_reason(repo, path) == "detached HEAD, merged, but is locked"
+
+
+def test_sweep_keeps_commits_held_only_by_this_worktrees_own_refs(repo: Path):
+    older = older_commit(repo)
+    path = detached_at(repo, older)
+    (path / "work.txt").write_text("work\n")
     run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "work", cwd=path)
-    run_git("push", "-q", "-u", "origin", branch, cwd=path)
-    return clone, path
+    run_git("commit", "-q", "-m", "kept by a worktree ref", cwd=path)
+    run_git("update-ref", "refs/worktree/keep", "HEAD", cwd=path)
+    run_git("checkout", "-q", "--detach", older, cwd=path)
+    run_git("reflog", "expire", "--expire=all", "--all", cwd=path)
+    idle(path)
+
+    assert kept_reason(repo, path) == (
+        "detached HEAD, merged, but has commits no branch or tag holds"
+    )
 
 
-def test_sweep_releases_slot_whose_upstream_was_deleted(repo: Path, tmp_path: Path):
-    clone, path = pushed_clone(repo, tmp_path, "shipped")
-    tip = git.rev_parse(clone, "shipped")
-    # The host merged it some way sweep cannot see, then deleted the branch.
-    run_git("branch", "-D", "shipped", cwd=repo)
+def test_sweep_keeps_a_tree_it_cannot_inspect_and_carries_on(repo: Path, monkeypatch):
+    older = older_commit(repo)
+    broken = detached_at(repo, older, name="wt-broken")
+    fine = detached_at(repo, older, name="wt-fine")
+    real = git.ignored_paths
 
-    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
+    def flaky(path: Path) -> list[str]:
+        if path == broken:
+            raise git.GitError("boom")
+        return real(path)
 
-    assert item.action == "released"
-    assert item.reason == "upstream gone; branch kept"
-    assert git.rev_parse(clone, "shipped") == tip
-    assert git.head_branch(path) is None
+    monkeypatch.setattr(git, "ignored_paths", flaky)
 
+    results = {r.name: r for r in Pool(repo, Config(size=0)).sweep(detached=True)}
 
-def test_sweep_keeps_slot_whose_upstream_still_exists(repo: Path, tmp_path: Path):
-    clone, path = pushed_clone(repo, tmp_path, "in-review")
-
-    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
-
-    assert item.action == "kept"
-    assert git.head_branch(path) == "in-review"
-
-
-def test_sweep_skips_dirty_slot_whose_upstream_was_deleted(repo: Path, tmp_path: Path):
-    clone, path = pushed_clone(repo, tmp_path, "shipped")
-    run_git("branch", "-D", "shipped", cwd=repo)
-    (path / "notes.txt").write_text("keep me\n")
-
-    [item] = Pool(clone, Config(size=1)).sweep(fetch=True)
-
-    assert item.action == "skipped"
-    assert (path / "notes.txt").read_text() == "keep me\n"
-
-
-@pytest.mark.parametrize("auto_sweep", [True, False])
-def test_refresh_sweeps_only_when_auto_sweep_is_on(repo: Path, auto_sweep: bool):
-    pool = Pool(repo, Config(size=1, auto_sweep=auto_sweep))
-    pool.fill()
-    slot, _ = pool.take("done")
-    (Path(slot.path) / "f.txt").write_text("x\n")
-    run_git("add", ".", cwd=Path(slot.path))
-    run_git("commit", "-q", "-m", "done", cwd=Path(slot.path))
-    merge_into_main(repo, "done")
-
-    refreshed = pool.refresh()
-
-    if auto_sweep:
-        # Released and brought onto the new base in the same pass.
-        assert [r.slot.name for r in refreshed] == [slot.name]
-        assert pool.status()[0].state == "ready"
-    else:
-        assert refreshed == []
-        assert pool.status()[0].state == "taken"
-
-
-def test_auto_sweep_keeps_a_slot_with_no_commits_yet(repo: Path):
-    pool = Pool(repo, Config(size=1, auto_sweep=True))
-    pool.fill()
-    pool.take("just-started")  # sits on main, so it looks merged
-
-    pool.refresh()
-
-    assert pool.taken("just-started").state == "taken"
-    [item] = pool.sweep(keep_fresh=True)
-    assert item.reason == "no commits yet"
+    assert results[str(broken)].action == "kept"
+    assert results[str(broken)].reason == (
+        "detached HEAD, merged, but could not be inspected: boom"
+    )
+    assert results[str(fine)].action == "removed"
