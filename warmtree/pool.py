@@ -108,8 +108,8 @@ def _detached_blocker(
 
     Each check guards something removal would destroy beyond the commit
     itself, which base already holds. check_stranded=False skips the
-    stranded-commit check, for callers that already proved nothing was
-    committed in the tree.
+    stranded-commit check, for callers whose tree's intact HEAD history
+    already proves nothing was committed in it.
     """
     if git.is_dirty(path):
         return "has uncommitted changes"
@@ -150,7 +150,13 @@ def _nested_blocker(repo: Path, path: Path) -> str | None:
     """
     if not git.untouched_since_created(path):
         return "may hold work made inside it"
-    return _detached_blocker(repo, path, check_stranded=False)
+    # A HEAD history that starts at creation, with HEAD still at the
+    # commit the tree was made at, proves no commit was made here. Once gc has
+    # expired it, the HEAD file only shows HEAD never moved after the tree
+    # was made, which a commit straight after creation (or a copy that
+    # reset file times) also looks like; then the commit must be held by a
+    # surviving ref too.
+    return _detached_blocker(repo, path, check_stranded=not git.creation_logged(path))
 
 
 class PoolError(Exception):
