@@ -322,15 +322,25 @@ def has_stranded_commits(repo: Path, path: Path) -> bool:
     return bool(stranded)
 
 
+# How close HEAD's timestamp must sit to the worktree's creation for HEAD to
+# count as never having moved. `git worktree add` writes both within
+# milliseconds; a person or tool moving HEAD takes far longer.
+CREATION_WINDOW_SECONDS = 5
+
+
 def untouched_since_created(path: Path) -> bool:
     """True when nothing has happened in this worktree since it was made.
 
     Its HEAD history starts with its creation (the entry whose old commit
     is all zeros) and HEAD never left the commit it was made at: `git
     worktree add -b` also logs a reset to that same commit. It has no refs
-    of its own either. No history, as with reflogs turned off, or history
-    whose creation entry gc already expired, proves nothing and counts as
-    touched.
+    of its own either.
+
+    `git gc` expires reflogs, which can leave the history empty or without
+    its creation entry. Then the HEAD file stands in: it must still hold
+    the detached commit it was written with when the worktree was made,
+    unchanged since (see _head_written_at_creation). No history file at
+    all, as with reflogs turned off, proves nothing and counts as touched.
     """
     log = git_dir(path) / "logs" / "HEAD"
     try:
@@ -338,15 +348,40 @@ def untouched_since_created(path: Path) -> bool:
     except OSError:
         return False
     entries = [line.split(" ", 2)[:2] for line in lines if line]
-    if not entries or entries[0][0].strip("0"):
-        return False
-    made_at = entries[0][1]
+    if entries and not entries[0][0].strip("0"):
+        made_at = entries[0][1]
+    else:
+        made_at = _head_written_at_creation(path)
+        if made_at is None:
+            return False
     for old, new in entries:
         moved_from_elsewhere = old.strip("0") and old != made_at
         if new != made_at or moved_from_elsewhere:
             return False
     own_refs = run(["for-each-ref", "--format=%(refname)", "refs/worktree/"], cwd=path)
     return not own_refs
+
+
+def _head_written_at_creation(path: Path) -> str | None:
+    """The detached commit HEAD was made at, if HEAD never moved since.
+
+    HEAD is rewritten whenever it moves, and `commondir` only when the
+    worktree is made, so equal timestamps mean HEAD still holds what
+    `git worktree add` wrote. A HEAD on a branch moves without being
+    rewritten, so it proves nothing here and gives None.
+    """
+    directory = git_dir(path)
+    try:
+        head = (directory / "HEAD").read_text(encoding="utf-8").strip()
+        head_written = (directory / "HEAD").stat().st_mtime
+        made = (directory / "commondir").stat().st_mtime
+    except OSError:
+        return None
+    if head.startswith("ref:"):
+        return None
+    if abs(head_written - made) > CREATION_WINDOW_SECONDS:
+        return None
+    return head
 
 
 def is_locked(path: Path) -> bool:
@@ -365,14 +400,13 @@ def gitlinks(path: Path) -> list[str]:
 
 
 def head_moved_at(path: Path) -> float:
-    """When HEAD last moved in this worktree, as a Unix timestamp."""
-    directory = git_dir(path)
-    stamps = [
-        (directory / name).stat().st_mtime
-        for name in ("HEAD", "logs/HEAD")
-        if (directory / name).exists()
-    ]
-    return max(stamps)
+    """When HEAD last moved in this detached worktree, as a Unix timestamp.
+
+    A detached HEAD file holds the commit itself, so git rewrites it on
+    every move. Its history file is no guide: `git gc` rewrites that when
+    it expires reflogs, which would make every worktree look used today.
+    """
+    return (git_dir(path) / "HEAD").stat().st_mtime
 
 
 def ignored_paths(path: Path) -> list[str]:
