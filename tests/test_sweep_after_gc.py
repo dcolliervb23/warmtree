@@ -104,3 +104,50 @@ def test_sweep_detached_removes_an_old_merged_checkout_after_gc(repo: Path):
 
     assert (result.action, result.reason) == ("removed", "detached, merged")
     assert not path.exists()
+
+
+def test_sweep_keeps_a_nested_tree_committed_in_right_after_it_was_made(repo: Path):
+    # A tool that makes a tree and commits at once rewrites HEAD within the
+    # creation window; once gc empties the log, only reachability shows it.
+    pool, slot_path = ready_slot(repo)
+    tree = nested(repo, slot_path, untouched=False)
+    run_git("commit", "-q", "--allow-empty", "-m", "made here", cwd=tree)
+    made_days_ago(tree, 30)
+    gc_expires_reflogs(repo)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.action == "kept"
+    assert result.reason == "nested in slot-1, but has commits no branch or tag holds"
+    assert tree.exists()
+
+
+def test_sweep_keeps_a_committed_nested_tree_copied_without_its_times(repo: Path):
+    # Copying the folder with fresh times lines HEAD up with commondir again.
+    pool, slot_path = ready_slot(repo)
+    tree = nested(repo, slot_path, untouched=False)
+    run_git("commit", "-q", "--allow-empty", "-m", "made here", cwd=tree)
+    gc_expires_reflogs(repo)
+    made_days_ago(tree, 20)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.action == "kept"
+    assert tree.exists()
+
+
+def test_sweep_keeps_a_nested_tree_whose_head_moved_just_past_the_window(
+    repo: Path,
+):
+    pool, slot_path = ready_slot(repo)
+    tree = nested(repo, slot_path, untouched=False)
+    made_days_ago(tree, 30)
+    head = git.git_dir(tree) / "HEAD"
+    moved = head.stat().st_mtime + 60  # a minute after creation
+    os.utime(head, (moved, moved))
+    gc_expires_reflogs(repo)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == "nested in slot-1, but may hold work made inside it"
+    assert tree.exists()
