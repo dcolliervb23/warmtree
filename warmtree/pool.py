@@ -193,7 +193,6 @@ class Pool:
                     return created
                 name = _next_name(slots)
                 path = self.dir / name
-                git.worktree_add_detached(self.repo_root, path, self.base())
                 slot = Slot(
                     name=name,
                     path=str(path),
@@ -204,8 +203,20 @@ class Pool:
                 )
                 slots.append(slot)
                 self.save_state(slots)
-            # Warming can take minutes. The lock is released so take() and
-            # status() keep working while it runs.
+            # Checkout and warming can take minutes. The lock is released
+            # so take() and status() keep working while they run.
+            try:
+                git.worktree_add_detached(self.repo_root, path, self.base())
+            except BaseException:
+                with self.locked():
+                    slots = self.load_state()
+                    try:
+                        slots.remove(_find(slots, name))
+                    except PoolError:
+                        pass
+                    else:
+                        self.save_state(slots)
+                raise
             created.append(self._warm(slot, run=True))
 
     def take(
@@ -373,11 +384,6 @@ class Pool:
             slots = self.load_state()
             slot = _find_taken(slots, branch)
             path = Path(slot.path)
-            if not git.owns_worktree(self.repo_root, path):
-                raise PoolError(
-                    f"{slot.name} is no longer a working tree of this "
-                    "repository; run `warmtree doctor`"
-                )
             if (
                 not force
                 and slot.lease_pid is not None
@@ -388,6 +394,24 @@ class Pool:
                     f"{slot.name} is held by process {slot.lease_pid} "
                     f"(since {slot.lease_since}); release from that session, "
                     "wait for it to exit, or use --force"
+                )
+            original_state = slot.state
+            original_branch = slot.branch
+            original_lease_pid = slot.lease_pid
+            original_lease_since = slot.lease_since
+            # Claim the slot while the slow git work runs without the lock.
+            # Warming keeps take and refresh away; if this process dies, the
+            # next refresh recovers the slot the same as a dead warm.
+            slot.state = "warming"
+            slot.branch = None
+            slot.lease_pid = os.getpid()
+            slot.lease_since = _now()
+            self.save_state(slots)
+        try:
+            if not git.owns_worktree(self.repo_root, path):
+                raise PoolError(
+                    f"{slot.name} is no longer a working tree of this "
+                    "repository; run `warmtree doctor`"
                 )
             if not force and git.is_dirty(path):
                 if confirm_discard is None:
@@ -406,6 +430,7 @@ class Pool:
             # adoption: with the branch done, the tree reset, and the lease
             # surrendered, nothing legitimate is watching the old path.
             home = self.dir / slot.name
+            new_path = slot.path
             if path.resolve() != home.resolve():
                 try:
                     # git worktree move into an existing directory NESTS the
@@ -414,19 +439,41 @@ class Pool:
                         raise git.GitError(f"{home} already exists")
                     self.dir.mkdir(parents=True, exist_ok=True)
                     git.worktree_move(self.repo_root, path, home)
-                    slot.path = str(home)
+                    new_path = str(home)
                     self.log(f"{slot.name} moved into the pool at {home}")
                 except git.GitError as exc:
                     # Still a working slot at its old address; doctor and
                     # status show where it lives.
                     self.log(f"{slot.name} stays at {path}: the move failed ({exc})")
-            slot.state = "ready"
-            slot.branch = None
-            slot.lease_pid = None
-            slot.lease_since = None
-            slot.released = _now()
-            self.save_state(slots)
-            return slot, branch_deleted
+            with self.locked():
+                slots = self.load_state()
+                current = _find(slots, slot.name)
+                current.path = new_path
+                current.state = "ready"
+                current.branch = None
+                current.lease_pid = None
+                current.lease_since = None
+                current.released = _now()
+                self.save_state(slots)
+                return current, branch_deleted
+        except BaseException:
+            with self.locked():
+                slots = self.load_state()
+                try:
+                    current = _find(slots, slot.name)
+                except PoolError:
+                    pass
+                else:
+                    if (
+                        current.state == "warming"
+                        and current.lease_pid == os.getpid()
+                    ):
+                        current.state = original_state
+                        current.branch = original_branch
+                        current.lease_pid = original_lease_pid
+                        current.lease_since = original_lease_since
+                        self.save_state(slots)
+            raise
 
     def adopt(self, path: Path) -> Slot:
         """Register an existing worktree as a taken slot, in place.
@@ -438,21 +485,23 @@ class Pool:
         adoption records it, nothing more. Adoption assumes the tree is
         warm: its lockfile hashes are recorded as the warm state.
         """
+        source = path.resolve()
+        if source == self.repo_root.resolve():
+            raise PoolError("cannot adopt the main worktree")
+        for slot in self.status():
+            if Path(slot.path).resolve() == source:
+                raise PoolError(f"{source} is already {slot.name}")
+        if not git.owns_worktree(self.repo_root, source):
+            raise PoolError(f"{source} is not a worktree of this repository")
+        branch = git.head_branch(source)
+        if branch is None:
+            raise PoolError(f"{source} has a detached HEAD; check out a branch first")
+        lockfiles = warm.hash_lockfiles(source, self.config.lockfiles)
         with self.locked():
             slots = self.load_state()
-            source = path.resolve()
-            if source == self.repo_root.resolve():
-                raise PoolError("cannot adopt the main worktree")
             for slot in slots:
                 if Path(slot.path).resolve() == source:
                     raise PoolError(f"{source} is already {slot.name}")
-            if not git.owns_worktree(self.repo_root, source):
-                raise PoolError(f"{source} is not a worktree of this repository")
-            branch = git.head_branch(source)
-            if branch is None:
-                raise PoolError(
-                    f"{source} has a detached HEAD; check out a branch first"
-                )
             if (
                 self.config.max_slots is not None
                 and len(slots) >= self.config.max_slots
@@ -466,7 +515,7 @@ class Pool:
                 branch=branch,
                 created=_now(),
                 warmed=_now(),
-                lockfiles=warm.hash_lockfiles(source, self.config.lockfiles),
+                lockfiles=lockfiles,
                 lease_pid=os.getppid(),
                 lease_since=_now(),
             )
@@ -615,16 +664,32 @@ class Pool:
         holds, and sweep would judge, and fail to release, the wrong one.
         """
         with self.locked():
+            snapshot = [
+                (slot.name, slot.branch, Path(slot.path))
+                for slot in self.load_state()
+                if slot.state == "taken"
+            ]
+        changes: list[tuple[str, str | None, str]] = []
+        for name, branch, path in snapshot:
+            if not path.is_dir():
+                continue
+            if not git.owns_worktree(self.repo_root, path):
+                continue
+            head = git.head_branch(path)
+            if head is None or head == branch:
+                continue
+            changes.append((name, branch, head))
+        if not changes:
+            return
+        with self.locked():
             slots = self.load_state()
             changed = False
-            for slot in slots:
-                path = Path(slot.path)
-                if slot.state != "taken" or not path.is_dir():
+            for name, branch, head in changes:
+                try:
+                    slot = _find(slots, name)
+                except PoolError:
                     continue
-                if not git.owns_worktree(self.repo_root, path):
-                    continue
-                head = git.head_branch(path)
-                if head is None or head == slot.branch:
+                if slot.state != "taken" or slot.branch != branch:
                     continue
                 self.log(f"{slot.name}: recorded {slot.branch}, has {head} checked out")
                 slot.branch = head
@@ -786,23 +851,55 @@ class Pool:
             # taken. warmed is deliberately not consulted: a rewarm after
             # a lockfile change would reset the clock of an unused slot.
             idle_first = sorted(removable, key=lambda s: s.released or s.created)
-            trimmed = 0
+            targets: list[Slot] = []
             for slot in idle_first:
-                if trimmed >= surplus:
+                if len(targets) >= surplus:
                     break
                 stamp = slot.released or slot.created
                 if datetime.fromisoformat(stamp).timestamp() > cutoff:
                     break  # everything after this is younger still
+                targets.append(slot)
+            if not targets:
+                return
+            gone = {slot.name for slot in targets}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        stamps = {slot.name: slot.released or slot.created for slot in targets}
+        self._delete_worktrees(
+            targets,
+            on_removed=lambda slot: self.log(
+                f"trimmed {slot.name}: unused since {stamps[slot.name]}, "
+                f"pool heading back to {self.config.size} ready"
+            ),
+        )
+
+    def _delete_worktrees(
+        self,
+        targets: list[Slot],
+        on_removed: Callable[[Slot], None] | None = None,
+    ) -> None:
+        """Delete worktrees the caller already dropped from state.
+
+        Runs with the lock released: a warm slot can carry a whole
+        dependency tree, and removing it takes far too long to hold the
+        pool lock. If git fails part way, slots not yet deleted go back
+        into state so doctor still sees them.
+        """
+        deleted: set[str] = set()
+        try:
+            for slot in targets:
                 git.worktree_remove(self.repo_root, Path(slot.path))
-                slots.remove(slot)
-                # Persist immediately: a failure removing the next slot
-                # must not leave state listing this already-deleted one.
-                self.save_state(slots)
-                trimmed += 1
-                self.log(
-                    f"trimmed {slot.name}: unused since {stamp}, "
-                    f"pool heading back to {self.config.size} ready"
-                )
+                deleted.add(slot.name)
+                if on_removed is not None:
+                    on_removed(slot)
+        except BaseException:
+            restore = [slot for slot in targets if slot.name not in deleted]
+            if restore:
+                with self.locked():
+                    slots = self.load_state()
+                    known = {slot.name for slot in slots}
+                    slots.extend(slot for slot in restore if slot.name not in known)
+                    self.save_state(slots)
+            raise
 
     def _at_home(self, slot: Slot) -> bool:
         """Whether the slot's folder lives in the pool directory."""
@@ -829,11 +926,12 @@ class Pool:
                 reverse=True,
             )
             removed = candidates[: max(surplus, 0)]
-            for slot in removed:
-                git.worktree_remove(self.repo_root, Path(slot.path))
-                slots.remove(slot)
-            self.save_state(slots)
-            return removed
+            if not removed:
+                return removed
+            gone = {slot.name for slot in removed}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        self._delete_worktrees(removed)
+        return removed
 
     def remove(
         self,
@@ -863,10 +961,10 @@ class Pool:
                     f"{', '.join(away)} lives outside the pool directory; "
                     "deleting it would remove your own folder, use --force"
                 )
-            for slot in targets:
-                git.worktree_remove(self.repo_root, Path(slot.path))
-            self.save_state([slot for slot in slots if slot not in targets])
-            return targets
+            gone = {slot.name for slot in targets}
+            self.save_state([slot for slot in slots if slot.name not in gone])
+        self._delete_worktrees(targets)
+        return targets
 
     def doctor(self, fix: bool = False) -> list[Finding]:
         """Compare state.json against git and the filesystem, report drift.
