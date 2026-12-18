@@ -136,18 +136,48 @@ def test_sweep_keeps_a_committed_nested_tree_copied_without_its_times(repo: Path
     assert tree.exists()
 
 
+def head_moved_after_creation(tree: Path, seconds: float) -> None:
+    head = git.git_dir(tree) / "HEAD"
+    moved = (git.git_dir(tree) / "commondir").stat().st_mtime + seconds
+    os.utime(head, (moved, moved))
+
+
 def test_sweep_keeps_a_nested_tree_whose_head_moved_just_past_the_window(
     repo: Path,
 ):
     pool, slot_path = ready_slot(repo)
     tree = nested(repo, slot_path, untouched=False)
     made_days_ago(tree, 30)
-    head = git.git_dir(tree) / "HEAD"
-    moved = head.stat().st_mtime + 60  # a minute after creation
-    os.utime(head, (moved, moved))
+    head_moved_after_creation(tree, 6)
     gc_expires_reflogs(repo)
 
     result = result_for(pool.sweep(), tree)
 
     assert result.reason == "nested in slot-1, but may hold work made inside it"
+    assert tree.exists()
+
+
+def test_sweep_counts_head_written_just_inside_the_window_as_creation(repo: Path):
+    pool, slot_path = ready_slot(repo)
+    tree = nested(repo, slot_path, untouched=False)
+    made_days_ago(tree, 30)
+    head_moved_after_creation(tree, 4)
+    gc_expires_reflogs(repo)
+
+    assert result_for(pool.sweep(), tree).action == "removed"
+
+
+def test_sweep_keeps_a_nested_tree_whose_commit_entry_alone_expired(repo: Path):
+    # gc's default expires unreachable entries sooner than the rest: the
+    # commit made in the tree goes, the creation entry stays.
+    pool, slot_path = ready_slot(repo)
+    tree = nested(repo, slot_path, untouched=False)
+    run_git("commit", "-q", "--allow-empty", "-m", "made here", cwd=tree)
+    made_days_ago(tree, 40)
+    run_git("reflog", "expire", "--expire-unreachable=now", "--all", cwd=repo)
+    assert git.creation_logged(tree)  # the case this test is about
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.action == "kept"
     assert tree.exists()
