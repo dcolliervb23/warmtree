@@ -307,6 +307,10 @@ def has_stranded_commits(repo: Path, path: Path) -> bool:
     that survive are read from the main worktree.
     """
     history = run(["reflog", "show", "--format=%H", "HEAD"], cwd=path)
+    # HEAD's own commit counts too: gc may have emptied the history.
+    history = "\n".join(
+        line for line in (run(["rev-parse", "HEAD"], cwd=path), history) if line
+    )
     own_refs = run(
         ["for-each-ref", "--format=%(objectname)", "refs/worktree/"], cwd=path
     )
@@ -326,6 +330,18 @@ def has_stranded_commits(repo: Path, path: Path) -> bool:
 # count as never having moved. `git worktree add` writes both within
 # milliseconds; a person or tool moving HEAD takes far longer.
 CREATION_WINDOW_SECONDS = 5
+
+
+def creation_logged(path: Path) -> bool:
+    """Whether this worktree's HEAD history still starts at its creation."""
+    try:
+        text = (git_dir(path) / "logs" / "HEAD").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return False
+    first = text.split("\n", 1)[0]
+    return bool(first) and not first.split(" ", 1)[0].strip("0")
 
 
 def untouched_since_created(path: Path) -> bool:
