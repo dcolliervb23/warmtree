@@ -187,7 +187,7 @@ run = ["npm ci"]               # commands run inside a slot at fill and refresh 
 copy = [".env", ".env.local"]  # untracked files copied from the main worktree
 env = true                     # write WARMTREE_SLOT=<n> into the copied env files
 
-[sweep]
+# [sweep]                      # warmtree 0.10.2 and older reject this table
 # github = true                # ask GitHub (via gh, if installed) about closed PRs; false: git only
 ```
 
