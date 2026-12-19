@@ -36,6 +36,9 @@ class Config:
     # How long surplus ready slots may sit unused before refresh trims the
     # pool back down to `size`. "off" keeps every slot forever.
     shrink_after: str = "14d"
+    # Whether sweep may ask GitHub, through `gh` when it is installed, about
+    # slots whose PR was closed or merged in a way git cannot prove.
+    github: bool = True
 
 
 # Which keys live in which table, and the TOML type each must have.
@@ -52,6 +55,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "shrink_after": str,
     },
     "warm": {"run": list, "copy": list, "env": bool},
+    "sweep": {"github": bool},
 }
 
 

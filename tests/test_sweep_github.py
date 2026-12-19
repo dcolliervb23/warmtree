@@ -89,9 +89,9 @@ def worked_slot(pool: Pool, branch: str = "feat/x") -> Path:
     """A slot taken for `branch` with one commit on it, never merged."""
     slot, _ = pool.take(branch)
     path = Path(slot.path)
-    (path / "work.txt").write_text("work\n")
+    (path / "work.txt").write_text(f"{branch}\n")
     run_git("add", ".", cwd=path)
-    run_git("commit", "-q", "-m", "work", cwd=path)
+    run_git("commit", "-q", "-m", f"work on {branch}", cwd=path)
     return path
 
 

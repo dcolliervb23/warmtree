@@ -1,0 +1,102 @@
+"""Ask GitHub about a branch's pull requests, through `gh` when it is there.
+
+Optional by design: warmtree needs nothing but Python and git. When `gh` is
+missing, not logged in, the remote is not on GitHub, or the call fails or
+times out, every question answers None and `skipped` says why, once. A
+caller treats None as "GitHub does not know", never as "nothing there".
+"""
+
+import json
+import os
+import shutil
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+
+GH = "gh"  # the command; tests point this at a fake
+TIMEOUT_SECONDS = 20
+PR_LIMIT = 20  # gh lists newest first; one branch rarely has more
+
+
+@dataclass(frozen=True)
+class PullRequest:
+    number: int
+    state: str  # OPEN | CLOSED | MERGED
+    head: str  # the commit the PR last pointed at
+    from_fork: bool
+
+
+class GitHub:
+    """One sweep's conversation with `gh`. The first failure ends it."""
+
+    def __init__(self, repo: Path) -> None:
+        self.repo = repo
+        self.skipped: str | None = None  # why GitHub was not checked
+
+    def pull_requests(self, branch: str) -> list[PullRequest] | None:
+        """Every PR whose head is `branch`, or None if GitHub cannot say."""
+        if self.skipped is not None:
+            return None
+        command = shutil.which(GH)
+        if command is None:
+            self.skipped = "gh is not installed"
+            return None
+        args = [
+            command,
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--limit",
+            str(PR_LIMIT),
+            "--json",
+            "number,state,headRefOid,isCrossRepository",
+        ]
+        try:
+            result = subprocess.run(
+                args,
+                cwd=self.repo,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=TIMEOUT_SECONDS,
+                env=_quiet_env(),
+            )
+        except subprocess.TimeoutExpired:
+            self.skipped = f"gh did not answer within {TIMEOUT_SECONDS}s"
+            return None
+        except OSError as exc:
+            self.skipped = f"gh could not run: {exc}"
+            return None
+        if result.returncode != 0:
+            lines = result.stderr.strip().splitlines() or [
+                f"exit code {result.returncode}"
+            ]
+            self.skipped = f"gh failed: {lines[0]}"
+            return None
+        try:
+            return [
+                PullRequest(
+                    number=int(item["number"]),
+                    state=str(item["state"]),
+                    head=str(item["headRefOid"]),
+                    from_fork=bool(item["isCrossRepository"]),
+                )
+                for item in json.loads(result.stdout)
+            ]
+        except (ValueError, KeyError, TypeError):
+            self.skipped = "gh answered with something warmtree cannot read"
+            return None
+
+
+def _quiet_env() -> dict[str, str]:
+    """The environment with gh's prompts and pager turned off."""
+    env = dict(os.environ)
+    env["GH_PROMPT_DISABLED"] = "1"
+    env["GH_PAGER"] = ""
+    env["NO_COLOR"] = "1"
+    return env

@@ -17,6 +17,7 @@ from pathlib import Path
 from warmtree import __version__, config, git, skill
 from warmtree.config import CONFIG_NAME, ConfigError
 from warmtree.git import GitError
+from warmtree.github import GitHub
 from warmtree.pool import REFRESH_STAMP, Pool, PoolError, Slot
 from warmtree.warm import WarmError
 
@@ -300,6 +301,12 @@ def build_parser() -> argparse.ArgumentParser:
         "of base are removed, unless they are locked, mid-operation, hold "
         "commits or nested repositories only they have, hold ignored files "
         "that are not dependency or build folders, or moved in the last 14 days. "
+        "When gh is installed and logged in, sweep also asks GitHub about "
+        "taken slots git cannot judge: a slot whose branch's newest PR was "
+        "closed without merging, or merged in a way git cannot prove, is "
+        "released if no PR for the branch is open and the branch has no "
+        "commits that PR lacks. The branch is always kept. Without gh, or "
+        "when it fails, sweep says so once and judges by git alone. "
         "With --dry-run nothing changes: sweep lists what it would clean up, "
         "what needs you, and what is still in flight.",
         epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
@@ -322,6 +329,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="change nothing; list what sweep would clean up, what needs you, "
         "and what is still in flight",
+    )
+    sweep.add_argument(
+        "--no-github",
+        action="store_true",
+        help="do not ask GitHub about PRs; judge by git alone (or set "
+        "github = false under [sweep] in .warmtree.toml)",
     )
     sweep.set_defaults(func=cmd_sweep)
 
@@ -768,9 +781,19 @@ def print_sweep_plan(results: list) -> None:
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
-    results = _pool().sweep(
-        fetch=args.fetch, detached=args.detached, dry_run=args.dry_run
+    pool = _pool()
+    client = None
+    if pool.config.github and not args.no_github:
+        client = GitHub(pool.repo_root)
+    results = pool.sweep(
+        fetch=args.fetch, detached=args.detached, dry_run=args.dry_run, github=client
     )
+    if client is not None and client.skipped is not None:
+        note(
+            f"GitHub not checked ({client.skipped}); closed PRs were not "
+            "looked up. To stop asking: --no-github, or github = false "
+            "under [sweep] in .warmtree.toml"
+        )
     if args.dry_run:
         print_sweep_plan(results)
         return 0

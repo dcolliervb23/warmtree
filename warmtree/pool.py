@@ -23,6 +23,7 @@ from pathlib import Path
 from warmtree import git, warm
 from warmtree.config import Config, pool_dir
 from warmtree.config import interval_seconds as config_interval
+from warmtree.github import GitHub
 from warmtree.lock import FileLock
 
 STATE_FILE = "state.json"
@@ -663,7 +664,11 @@ class Pool:
             return slot
 
     def sweep(
-        self, fetch: bool = False, detached: bool = False, dry_run: bool = False
+        self,
+        fetch: bool = False,
+        detached: bool = False,
+        dry_run: bool = False,
+        github: GitHub | None = None,
     ) -> list["Swept"]:
         """Fold finished work back into the pool.
 
@@ -683,6 +688,11 @@ class Pool:
         With dry_run=True nothing in the pool or any worktree changes (fetch
         still updates origin's refs); the results say what a real sweep
         would do, from the same checks.
+
+        With a GitHub client, a taken slot git cannot judge is also freed
+        when its branch's newest PR was closed or merged on GitHub and the
+        branch holds nothing that PR did not. The branch is always kept:
+        GitHub never decides that anything is deleted.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -753,6 +763,8 @@ class Pool:
                 results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
                 continue
             why = landed(branch)
+            if why is None and github is not None:
+                why = self._done_on_github(github, branch)
             if why is None:
                 results.append(Swept(slot.name, branch, "kept", "not merged", taken_as))
                 continue
@@ -903,6 +915,29 @@ class Pool:
             reason = f"nested in {slot.name}, untouched since created"
             results.append(Swept(label, branch, "removed", reason))
         return results, stays
+
+    def _done_on_github(self, github: GitHub, branch: str) -> str | None:
+        """Why GitHub says `branch` is done, or None.
+
+        Done means the newest PR for the branch from this repository (not a
+        fork that happens to use the same name) is closed or merged, no PR
+        for it is open, and the local branch holds no commit that PR head
+        lacks: whatever was here is on GitHub under the PR.
+        """
+        prs = github.pull_requests(branch)
+        if not prs:
+            return None
+        ours = [pr for pr in prs if not pr.from_fork]
+        if not ours or any(pr.state == "OPEN" for pr in ours):
+            return None
+        newest = max(ours, key=lambda pr: pr.number)
+        if not git.is_ancestor(self.repo_root, branch, newest.head):
+            return None  # commits made here after the PR, or a head we lack
+        if newest.state == "MERGED":
+            return f"PR #{newest.number} merged on GitHub; branch kept"
+        if newest.state == "CLOSED":
+            return f"PR #{newest.number} closed without merging; branch kept"
+        return None
 
     def _renamed_to(self, slot: Slot) -> str | None:
         """The branch a taken slot now holds, if its recorded branch is gone.
