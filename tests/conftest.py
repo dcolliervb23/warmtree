@@ -49,3 +49,14 @@ def no_auto_refresh(monkeypatch: pytest.MonkeyPatch):
     The dedicated auto-refresh tests delete this variable to opt back in.
     """
     monkeypatch.setenv("WARMTREE_AUTO_REFRESH", "off")
+
+
+@pytest.fixture(autouse=True)
+def no_real_gh(monkeypatch: pytest.MonkeyPatch):
+    """Tests never reach GitHub through the developer's own `gh`.
+
+    The `gh` fixture in test_sweep_github.py points this at a fake.
+    """
+    from warmtree import github
+
+    monkeypatch.setattr(github, "GH", "warmtree-test-no-such-gh")
