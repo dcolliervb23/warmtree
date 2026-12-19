@@ -38,6 +38,7 @@ SHIPPED_SKILL_HASHES = (
     "ddb6c9998808dd7705b4dfc7cdc96d877e1bbf48b2e3a5c56d48ce63f4470d23",  # unreleased
     "423280269f0f973bb1bdfd3361e0062a576aa2c1675a78f264d8dc992202cb29",  # unreleased
     "ade51fab9b9c92f609a3b11eb1cf48032538ab57da627ea583544df30f5c0264",  # unreleased
+    "2d3349ddd0d7f84f7e911049c5b16a8c8cb5ebe1075842f5cbcb7e246b35bcce",  # unreleased
 )
 
 

@@ -145,3 +145,16 @@ Append here instead of expanding DESIGN.md.
       `merge-tree --write-tree`; gc removes them.
     - `test_a_commit_whose_creation_entry_expired_is_not_untouched` passes
       through the moved-HEAD check, not the first-entry check it names.
+
+## sweep's GitHub lookup: slots it keeps that it could free (from PR #36 review)
+
+- A `copy` file inside a folder git ignores whole (`secrets/` holding
+  `secrets/dev.json`) is reported as the folder, which never matches an
+  as-warmed copy, so such slots always stay. Treat the folder as warmed
+  when every file in it is an as-warmed copy.
+- Ordinary tool leftovers (`.coverage`, `.idea/`, `.eslintcache`,
+  `*.tsbuildinfo`, a global gitignore's `.DS_Store`) keep a slot under
+  "needs you". Safe, but in many repos the lookup will rarely free a slot.
+- A hand-made file inside a whole-ignored build folder (`build/.env`) is
+  not seen, as with `--detached`; it is not deleted, but stays for the
+  next taker.

@@ -270,6 +270,7 @@ class Swept:
             ", but holds ignored files " in self.reason
             or ", but it is an adopted worktree" in self.reason
             or ", but could not be inspected: " in self.reason
+            or ", but its branch changes .gitignore" in self.reason
         ):
             return "needs-you"
         if "(sweep --detached removes it)" in self.reason:
@@ -774,7 +775,9 @@ class Pool:
                 if done is not None:
                     why, closed_at = done
                     try:
-                        blocker = self._github_blocker(slot, closed_at)
+                        blocker = self._github_blocker(
+                            slot, branch, base_ref, closed_at
+                        )
                     except (git.GitError, OSError) as exc:
                         blocker = f"could not be inspected: {exc}"
                     if blocker is not None:
@@ -961,7 +964,9 @@ class Pool:
             return None
         return why, newest.closed_at
 
-    def _github_blocker(self, slot: Slot, closed_at: str | None) -> str | None:
+    def _github_blocker(
+        self, slot: Slot, branch: str, base_ref: str, closed_at: str | None
+    ) -> str | None:
         """Why a slot GitHub calls done must stay taken anyway, or None.
 
         Git never proved this branch landed, so the slot may still be
@@ -975,13 +980,20 @@ class Pool:
         if path.resolve() != (self.dir / slot.name).resolve():
             return "it is an adopted worktree; release it yourself if it is done"
         closed = _parse_time(closed_at)
+        if closed is None:
+            return "GitHub did not say when the PR closed"
         taken = _parse_time(slot.lease_since)
-        if (
-            closed is None
-            or git.head_moved_at(path) > closed
-            or (taken is not None and taken > closed)
-        ):
+        if git.head_moved_at(path) > closed or (taken is not None and taken > closed):
             return "the slot was taken or used after the PR closed"
+        # Release checks out base and cleans untracked files. Base already
+        # carries a landed branch's ignore rules; a closed one's it may not,
+        # so a folder only the branch ignores would be deleted.
+        changed = git.changed_since_fork(self.repo_root, base_ref, branch)
+        if any(PurePosixPath(name).name == ".gitignore" for name in changed):
+            return (
+                "its branch changes .gitignore, so release could delete files "
+                "only the branch ignores"
+            )
         as_warmed = {
             PurePosixPath(name).as_posix()
             for name in self.config.copy

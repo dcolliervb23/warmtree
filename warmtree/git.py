@@ -514,6 +514,12 @@ def checkout_new_branch(path: Path, branch: str, start: str) -> None:
     run(["checkout", "--quiet", "-b", branch, start], cwd=path)
 
 
+def changed_since_fork(repo: Path, base: str, branch: str) -> list[str]:
+    """Paths `branch` changed since it forked from `base`."""
+    output = run(["diff", "--name-only", "-z", f"{base}...{branch}", "--"], cwd=repo)
+    return [name for name in output.split("\0") if name]
+
+
 def reset_to_detached(path: Path, ref: str) -> None:
     """Park the worktree on `ref` with a detached HEAD and a clean tree.
 
