@@ -94,10 +94,36 @@ def is_env_file(name: str) -> bool:
 
 
 def set_slot_variable(path: Path, slot_number: int) -> None:
-    lines = path.read_text(encoding="utf-8").splitlines()
-    lines = [line for line in lines if not line.startswith(f"{ENV_VAR}=")]
+    text = path.read_text(encoding="utf-8")
+    path.write_text(_with_slot_variable(text, slot_number), encoding="utf-8")
+
+
+def _with_slot_variable(text: str, slot_number: int) -> str:
+    lines = [line for line in text.splitlines() if not line.startswith(f"{ENV_VAR}=")]
     lines.append(f"{ENV_VAR}={slot_number}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return "\n".join(lines) + "\n"
+
+
+def copied_as_warmed(
+    source_root: Path, slot_path: Path, name: str, slot_number: int, env: bool
+) -> bool:
+    """Whether the slot's copy of `name` is exactly what warming would write.
+
+    Anything else (an edit in the slot, or a source changed since) means the
+    slot's copy may be the only one of its kind, and refresh would replace it.
+    """
+    source = source_root / name
+    target = slot_path / name
+    if not source.is_file() or target.is_symlink() or not target.is_file():
+        return False
+    try:
+        expected = source.read_bytes()
+        if env and is_env_file(name):
+            text = _with_slot_variable(expected.decode("utf-8"), slot_number)
+            expected = text.encode("utf-8")
+        return target.read_bytes() == expected
+    except (OSError, UnicodeError):
+        return False
 
 
 def run_commands(

@@ -195,6 +195,6 @@ run = []                     # run inside a slot at fill and refresh, e.g. ["npm
 copy = []                    # untracked files copied from the main repo, e.g. [".env"]
 env = true                   # write WARMTREE_SLOT=<n> into the copied env files
 
-[sweep]
+# [sweep]                    # uncomment both lines to change this
 # github = true              # ask GitHub (via gh, if installed) about closed PRs
 """

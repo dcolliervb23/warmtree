@@ -24,6 +24,7 @@ class PullRequest:
     state: str  # OPEN | CLOSED | MERGED
     head: str  # the commit the PR last pointed at
     from_fork: bool
+    closed_at: str | None  # ISO 8601, None while open
 
 
 class GitHub:
@@ -52,7 +53,7 @@ class GitHub:
             "--limit",
             str(PR_LIMIT),
             "--json",
-            "number,state,headRefOid,isCrossRepository",
+            "number,state,headRefOid,isCrossRepository,closedAt",
         ]
         try:
             result = subprocess.run(
@@ -85,6 +86,7 @@ class GitHub:
                     state=str(item["state"]),
                     head=str(item["headRefOid"]),
                     from_fork=bool(item["isCrossRepository"]),
+                    closed_at=item.get("closedAt") or None,
                 )
                 for item in json.loads(result.stdout)
             ]
