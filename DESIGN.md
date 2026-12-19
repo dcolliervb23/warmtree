@@ -24,6 +24,10 @@ and warmtree-for-create plus worktrunk-for-everything-else.
 
 - Standard library only. No runtime dependencies. `uvx warmtree` must work
   on a machine with nothing but Python and git.
+- Outside tools may only add answers. `sweep` asks GitHub through `gh` when
+  it is installed, to free slots whose PR was closed; without `gh` it does
+  exactly what git alone allows. GitHub's answer frees a slot and keeps its
+  branch; it never decides that anything is deleted.
 - Stack-agnostic. warmtree never knows what npm or dotnet are. Projects
   declare their own warm commands.
 - Boring, readable Python. Every line should be explainable to a reviewer.
