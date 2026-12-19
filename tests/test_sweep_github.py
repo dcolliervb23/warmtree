@@ -9,6 +9,8 @@ does what it did before. GitHub never decides that anything is deleted.
 import json
 import os
 import sys
+import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -76,23 +78,56 @@ def gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeGh:
     return fake
 
 
-def pr(number: int, state: str, head: str, cross: bool = False) -> dict:
+def hours_ago(hours: float) -> str:
+    then = datetime.now(UTC) - timedelta(hours=hours)
+    return then.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def pr(
+    number: int,
+    state: str,
+    head: str,
+    cross: bool = False,
+    closed_at: str | None = None,
+) -> dict:
+    if closed_at is None and state != "OPEN":
+        closed_at = hours_ago(1)
     return {
         "number": number,
         "state": state,
         "headRefOid": head,
         "isCrossRepository": cross,
+        "closedAt": closed_at,
     }
 
 
 def worked_slot(pool: Pool, branch: str = "feat/x") -> Path:
-    """A slot taken for `branch` with one commit on it, never merged."""
+    """A slot taken for `branch` a day ago, with one commit, never merged."""
     slot, _ = pool.take(branch)
     path = Path(slot.path)
     (path / "work.txt").write_text(f"{branch}\n")
     run_git("add", ".", cwd=path)
     run_git("commit", "-q", "-m", f"work on {branch}", cwd=path)
+    taken_at(pool, slot.name, path, hours=24)
     return path
+
+
+def taken_at(pool: Pool, name: str, path: Path, hours: float) -> None:
+    """Make the slot look taken, and its HEAD last moved, `hours` ago."""
+    then = time.time() - hours * 3600
+    head = Path(run_git("rev-parse", "--absolute-git-dir", cwd=path)) / "HEAD"
+    os.utime(head, (then, then))
+    since = datetime.fromtimestamp(then, UTC).isoformat(timespec="seconds")
+    pool._update_slot(name, lease_since=since)
+
+
+def pushed(repo: Path, branch: str) -> None:
+    """Push `branch` to a bare origin with an upstream, as a real PR's is."""
+    origin = repo.parent / "origin.git"
+    if not origin.exists():
+        run_git("init", "-q", "--bare", str(origin), cwd=repo)
+        run_git("remote", "add", "origin", str(origin), cwd=repo)
+    run_git("push", "-q", "-u", "origin", branch, cwd=repo)
 
 
 def tip(path: Path) -> str:
@@ -104,6 +139,7 @@ def test_sweep_frees_a_slot_whose_pr_was_closed_and_keeps_the_branch(
 ):
     pool = Pool(repo, Config(size=0))
     path = worked_slot(pool)
+    pushed(repo, "feat/x")
     gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
 
     [result] = pool.sweep(github=github.GitHub(repo))
@@ -121,6 +157,7 @@ def test_sweep_frees_a_slot_whose_pr_was_closed_and_keeps_the_branch(
 def test_sweep_frees_a_slot_github_merged_that_git_cannot_prove(repo: Path, gh: FakeGh):
     pool = Pool(repo, Config(size=0))
     path = worked_slot(pool)
+    pushed(repo, "feat/x")
     gh.answer({"feat/x": [pr(12, "MERGED", tip(path))]})
 
     [result] = pool.sweep(github=github.GitHub(repo))
@@ -137,7 +174,7 @@ def test_sweep_keeps_a_slot_when_another_pr_for_the_branch_is_open(
 ):
     pool = Pool(repo, Config(size=0))
     path = worked_slot(pool)
-    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path)), pr(15, "OPEN", tip(path))]})
+    gh.answer({"feat/x": [pr(15, "CLOSED", tip(path)), pr(12, "OPEN", tip(path))]})
 
     [result] = pool.sweep(github=github.GitHub(repo))
 
@@ -249,6 +286,8 @@ def test_sweep_follows_a_placeholder_to_the_real_branch_on_github(
     path = Path(slot.path)
     run_git("branch", "-q", "-m", "feat/real", cwd=path)
     run_git("commit", "-q", "--allow-empty", "-m", "real work", cwd=path)
+    taken_at(pool, slot.name, path, hours=24)
+    pushed(repo, "feat/real")
     gh.answer({"feat/real": [pr(12, "CLOSED", tip(path))]})
 
     [result] = pool.sweep(github=github.GitHub(repo))
@@ -403,3 +442,110 @@ def test_cli_sweep_says_nothing_about_github_when_no_slot_needed_it(
     assert main(["sweep", "--dry-run"]) == 0
 
     assert "GitHub" not in capsys.readouterr().err
+
+
+def test_sweep_keeps_a_slot_taken_again_after_its_pr_closed(repo: Path, gh: FakeGh):
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path), closed_at=hours_ago(48))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason == (
+        "PR #12 closed without merging; branch kept, "
+        "but the slot was taken or used after the PR closed"
+    )
+    assert result.group == "in-flight"
+    assert pool.status()[0].state == "taken"
+
+
+def test_sweep_keeps_a_slot_whose_head_moved_after_its_pr_closed(
+    repo: Path, gh: FakeGh
+):
+    # Taken before the close, then checked out again to redo the work.
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path), closed_at=hours_ago(2))]})
+    run_git("checkout", "-q", "--detach", cwd=path)
+    run_git("checkout", "-q", "feat/x", cwd=path)
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert pool.status()[0].state == "taken"
+
+
+def test_sweep_keeps_a_slot_holding_ignored_files_it_cannot_rebuild(
+    repo: Path, gh: FakeGh
+):
+    (repo / ".gitignore").write_text("notes.md\n")
+    run_git("add", ".gitignore", cwd=repo)
+    run_git("commit", "-q", "-m", "ignore notes", cwd=repo)
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    (path / "notes.md").write_text("mine\n")
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason == (
+        "PR #12 closed without merging; branch kept, "
+        "but holds ignored files sweep cannot rebuild: notes.md"
+    )
+    assert result.group == "needs-you"
+    assert pool.status()[0].state == "taken"
+
+
+def env_repo(repo: Path) -> Config:
+    (repo / ".gitignore").write_text(".env\n")
+    (repo / ".env").write_text("DB=main\n")
+    run_git("add", ".gitignore", cwd=repo)
+    run_git("commit", "-q", "-m", "ignore env", cwd=repo)
+    return Config(size=1, copy=(".env",))
+
+
+def test_sweep_frees_a_slot_whose_copied_env_is_as_warming_wrote_it(
+    repo: Path, gh: FakeGh
+):
+    pool = Pool(repo, env_repo(repo))
+    pool.fill()
+    path = worked_slot(pool)
+    assert (path / ".env").exists()
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "released"
+
+
+def test_sweep_keeps_a_slot_whose_copied_env_was_edited(repo: Path, gh: FakeGh):
+    pool = Pool(repo, env_repo(repo))
+    pool.fill()
+    path = worked_slot(pool)
+    (path / ".env").write_text("DB=feature\n")
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason.endswith("holds ignored files sweep cannot rebuild: .env")
+
+
+def test_sweep_keeps_an_adopted_slot_whose_pr_closed(repo: Path, gh: FakeGh):
+    pool = Pool(repo, Config(size=0))
+    path = repo.parent / "hand-made"
+    run_git("worktree", "add", "-q", "-b", "feat/x", str(path), cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "work", cwd=path)
+    slot = pool.adopt(path)
+    taken_at(pool, slot.name, path, hours=24)
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason.endswith(
+        "but it is an adopted worktree; release it yourself if it is done"
+    )
+    assert path.exists()
