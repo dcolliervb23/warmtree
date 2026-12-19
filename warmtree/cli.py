@@ -305,8 +305,11 @@ def build_parser() -> argparse.ArgumentParser:
         "taken slots git cannot judge: a slot whose branch's newest PR was "
         "closed without merging, or merged in a way git cannot prove, is "
         "released if no PR for the branch is open and the branch has no "
-        "commits that PR lacks. The branch is always kept. Without gh, or "
-        "when it fails, sweep says so once and judges by git alone. "
+        "commits that PR lacks. The branch is always kept. Such a slot "
+        "stays taken if it holds ignored files sweep cannot rebuild, was "
+        "taken or used after the PR closed, or was adopted. PRs opened from "
+        "a fork are not looked up. Without gh, or when it fails, sweep says "
+        "so once and judges by git alone. "
         "With --dry-run nothing changes: sweep lists what it would clean up, "
         "what needs you, and what is still in flight.",
         epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
@@ -772,8 +775,9 @@ def print_sweep_plan(results: list) -> None:
         if group == "in-flight" and any(i.reason == "not merged" for i in items):
             print(
                 "  (squash-merged branches show here when the squash was "
-                "edited while merging, or when the worktree is not a slot; "
-                "release those yourself once you confirm)"
+                "edited while merging, or when the worktree is not a slot, "
+                "and so do branches whose PR is still open or GitHub was not "
+                "asked about; release those yourself once you confirm)"
             )
     if not results:
         print("nothing to sweep")
@@ -790,9 +794,9 @@ def cmd_sweep(args: argparse.Namespace) -> int:
     )
     if client is not None and client.skipped is not None:
         note(
-            f"GitHub not checked ({client.skipped}); closed PRs were not "
-            "looked up. To stop asking: --no-github, or github = false "
-            "under [sweep] in .warmtree.toml"
+            f"GitHub not checked ({client.skipped}); slots from then on "
+            "were judged by git alone. To stop asking: --no-github, or "
+            "github = false under [sweep] in .warmtree.toml"
         )
     if args.dry_run:
         print_sweep_plan(results)

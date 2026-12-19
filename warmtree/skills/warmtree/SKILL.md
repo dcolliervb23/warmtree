@@ -192,7 +192,9 @@ abandoned.
 | `skipped <slot> (...): <slot> is no longer taken as <name>` or `... no longer has <branch> checked out` | The slot changed while `sweep` ran, so it left the slot alone. | Run `warmtree sweep --dry-run` again. |
 | `released: <slot> (<branch>): PR #N closed without merging; branch kept` | GitHub shows the branch's newest PR closed, none open, and the branch has nothing that PR lacks, so `sweep` freed the slot. | Nothing. The branch stays; `warmtree take <branch>` resumes it. Ask the user before deleting it. |
 | `released: <slot> (<branch>): PR #N merged on GitHub; branch kept` | GitHub merged the PR in a way git cannot prove (for example, edits made while merging). | Nothing. Ask the user before deleting the branch. |
-| `GitHub not checked (<reason>); closed PRs were not looked up...` | `gh` is missing, not logged in, the remote is not on GitHub, or the call failed, so `sweep` judged by git alone. | Nothing; sweep's other results stand. Mention it to the user if a slot they expected to be freed stayed. |
+| `kept <slot> (<branch>): PR #N ..., but holds ignored files sweep cannot rebuild: <files>` or `..., but it is an adopted worktree...` | GitHub calls the branch done, but the slot holds files only it has, or lives in a folder the user chose. | Tell the user; they decide whether to keep the files and release the slot (`warmtree release <branch>`). |
+| `<slot> (<branch>): PR #N ..., but the slot was taken or used after the PR closed` | Someone picked the branch back up after the PR closed, so `sweep` leaves it. | Nothing. |
+| `GitHub not checked (<reason>); slots from then on were judged by git alone...` | `gh` is missing, not logged in, the remote is not on GitHub, or the call failed, so `sweep` judged by git alone. | Nothing; sweep's other results stand. Mention it to the user if a slot they expected to be freed stayed. |
 | `skipped <slot> (<branch>): <git error>` | Releasing that slot failed; sweep moved on to the rest. | Show the user the error; retry `warmtree release <branch>` once it is fixed. |
 | ``slot-N is no longer a working tree of this repository; run `warmtree doctor` `` or `slot-N directory is missing` | The slot's folder was deleted or replaced outside warmtree. | Run `warmtree doctor` and show the user its report; ask before `--fix`. |
 | `kept branch <x>: it has commits that are not merged` or `kept branch <x>: it is the base branch` | `release` returned the slot but kept the branch on purpose. | Nothing; never delete the branch yourself. Ask the user before deleting an unmerged branch. |
@@ -226,8 +228,9 @@ abandoned.
 `adopt` changes nothing on disk: the worktree is registered where it is,
 and the folder moves into the pool later, at release, once the branch is
 done. Only run it when the user asks you to onboard an existing worktree.
-`sweep` touches only branches that landed on base, merged or squashed, and
-skips dirty trees, but it does move the merged worktrees' folders into the pool; run
+`sweep` frees slots whose branch landed on base, merged or squashed, and,
+when `gh` is set up, slots whose PR GitHub shows closed or merged; it skips
+dirty trees, but it does move the merged worktrees' folders into the pool. Run
 it when the user asks for a cleanup, not on your own initiative.
 
 Start every cleanup with `warmtree sweep --dry-run` (add `--fetch` when the
@@ -242,7 +245,10 @@ still need a real merge); one edited while merging still looks unmerged and
 stays in flight, so release it only once the user confirms it is merged.
 When `gh` is installed and logged in, sweep also frees a slot whose
 branch's newest PR was closed or merged on GitHub, keeping the branch;
-`--no-github` turns that off.
+`--no-github` turns that off. A closed PR is not always abandoned work:
+before a real sweep, show the user every `PR #N closed without merging`
+line from the dry run, and add `--no-github` if they are still working on
+any of those branches.
 A slot taken under a placeholder is judged by the branch it has checked
 out once the placeholder branch is gone and commits were made on the
 checked-out one. Worktrees your tools create inside a slot are removed by sweep
