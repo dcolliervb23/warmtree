@@ -549,3 +549,91 @@ def test_sweep_keeps_an_adopted_slot_whose_pr_closed(repo: Path, gh: FakeGh):
         "but it is an adopted worktree; release it yourself if it is done"
     )
     assert path.exists()
+
+
+def test_sweep_frees_a_slot_whose_copied_env_has_windows_line_endings(
+    repo: Path, gh: FakeGh
+):
+    # Warming writes text, which Windows saves with CRLF line endings.
+    pool = Pool(repo, env_repo(repo))
+    pool.fill()
+    path = worked_slot(pool)
+    (path / ".env").write_bytes(b"DB=main\r\nWARMTREE_SLOT=1\r\n")
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "released"
+
+
+def test_sweep_goes_on_past_a_slot_whose_folder_is_gone(repo: Path, gh: FakeGh):
+    import shutil
+
+    pool = Pool(repo, Config(size=0))
+    gone = worked_slot(pool, "feat/gone")
+    kept = worked_slot(pool, "feat/kept")
+    gh.answer(
+        {
+            "feat/gone": [pr(12, "CLOSED", tip(gone))],
+            "feat/kept": [pr(13, "CLOSED", tip(kept))],
+        }
+    )
+    shutil.rmtree(gone)
+
+    results = {r.branch: r for r in pool.sweep(github=github.GitHub(repo))}
+
+    assert results["feat/gone"].action == "skipped"
+    assert "no longer a working tree" in results["feat/gone"].reason
+    assert results["feat/kept"].action == "released"
+
+
+def test_sweep_goes_on_past_a_slot_that_is_no_longer_a_worktree(repo: Path, gh: FakeGh):
+    pool = Pool(repo, Config(size=0))
+    broken = worked_slot(pool, "feat/broken")
+    kept = worked_slot(pool, "feat/kept")
+    gh.answer(
+        {
+            "feat/broken": [pr(12, "CLOSED", tip(broken))],
+            "feat/kept": [pr(13, "CLOSED", tip(kept))],
+        }
+    )
+    (broken / ".git").unlink()
+
+    results = {r.branch: r for r in pool.sweep(github=github.GitHub(repo))}
+
+    assert results["feat/broken"].action == "skipped"
+    assert results["feat/kept"].action == "released"
+
+
+def test_sweep_keeps_a_slot_taken_after_the_close_though_head_is_older(
+    repo: Path, gh: FakeGh
+):
+    # The lease alone shows the slot was taken again after the close.
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)  # HEAD and lease a day old
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path), closed_at=hours_ago(12))]})
+    pool._update_slot("slot-1", lease_since=hours_ago(1).replace("Z", "+00:00"))
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason.endswith("but the slot was taken or used after the PR closed")
+
+
+def test_cli_sweep_names_a_closed_pr_slot_it_kept(
+    repo: Path, gh: FakeGh, capsys, monkeypatch
+):
+    (repo / ".gitignore").write_text("notes.md\n")
+    run_git("add", ".gitignore", cwd=repo)
+    run_git("commit", "-q", "-m", "ignore notes", cwd=repo)
+    path = worked_slot(Pool(repo, Config(size=0)))
+    (path / "notes.md").write_text("mine\n")
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+    monkeypatch.chdir(repo)
+
+    assert main(["sweep"]) == 0
+
+    assert (
+        "kept slot-1: PR #12 closed without merging; branch kept, "
+        "but holds ignored files sweep cannot rebuild: notes.md\n"
+    ) in capsys.readouterr().err
