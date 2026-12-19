@@ -819,6 +819,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             item.reason.startswith("detached HEAD, merged")
             or item.reason.startswith("nested in ")
             or ", but nested worktree " in item.reason
+            or item.reason.startswith("PR #")
         ):
             note(f"kept {item.name}: {item.reason}")
     kept = sum(1 for item in results if item.action == "kept")

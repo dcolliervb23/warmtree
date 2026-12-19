@@ -269,6 +269,7 @@ class Swept:
         if self.reason.startswith("PR #") and (
             ", but holds ignored files " in self.reason
             or ", but it is an adopted worktree" in self.reason
+            or ", but could not be inspected: " in self.reason
         ):
             return "needs-you"
         if "(sweep --detached removes it)" in self.reason:
@@ -772,7 +773,10 @@ class Pool:
                 done = self._done_on_github(github, branch)
                 if done is not None:
                     why, closed_at = done
-                    blocker = self._github_blocker(slot, closed_at)
+                    try:
+                        blocker = self._github_blocker(slot, closed_at)
+                    except (git.GitError, OSError) as exc:
+                        blocker = f"could not be inspected: {exc}"
                     if blocker is not None:
                         reason = f"{why}, but {blocker}"
                         results.append(
@@ -966,6 +970,8 @@ class Pool:
         but not those, and refresh overwrites copied files.
         """
         path = Path(slot.path)
+        if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+            return None  # release's own refusal names this, and sweep goes on
         if path.resolve() != (self.dir / slot.name).resolve():
             return "it is an adopted worktree; release it yourself if it is done"
         closed = _parse_time(closed_at)

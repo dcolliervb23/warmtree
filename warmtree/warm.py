@@ -117,11 +117,14 @@ def copied_as_warmed(
     if not source.is_file() or target.is_symlink() or not target.is_file():
         return False
     try:
-        expected = source.read_bytes()
         if env and is_env_file(name):
-            text = _with_slot_variable(expected.decode("utf-8"), slot_number)
-            expected = text.encode("utf-8")
-        return target.read_bytes() == expected
+            # Written as text, so line endings follow the platform: compare
+            # as text, as Python reads it back.
+            expected = _with_slot_variable(
+                source.read_text(encoding="utf-8"), slot_number
+            )
+            return target.read_text(encoding="utf-8") == expected
+        return target.read_bytes() == source.read_bytes()
     except (OSError, UnicodeError):
         return False
 
