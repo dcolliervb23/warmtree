@@ -637,3 +637,42 @@ def test_cli_sweep_names_a_closed_pr_slot_it_kept(
         "kept slot-1: PR #12 closed without merging; branch kept, "
         "but holds ignored files sweep cannot rebuild: notes.md\n"
     ) in capsys.readouterr().err
+
+
+def test_sweep_keeps_a_slot_whose_branch_ignores_a_folder_base_does_not(
+    repo: Path, gh: FakeGh
+):
+    # Release checks out base and cleans untracked files; a folder only the
+    # closed branch ignored would be deleted with everything in it.
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    (path / ".gitignore").write_text("bin/\n")
+    run_git("add", ".gitignore", cwd=path)
+    run_git("commit", "-q", "-m", "ignore bin", cwd=path)
+    taken_at(pool, "slot-1", path, hours=24)
+    (path / "bin").mkdir()
+    (path / "bin" / "deploy.sh").write_text("echo mine\n")
+    gh.answer({"feat/x": [pr(12, "CLOSED", tip(path))]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason.endswith(
+        "but its branch changes .gitignore, so release could delete files "
+        "only the branch ignores"
+    )
+    assert result.group == "needs-you"
+    assert (path / "bin" / "deploy.sh").exists()
+
+
+def test_sweep_says_so_when_github_gives_no_close_time(repo: Path, gh: FakeGh):
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    entry = pr(12, "CLOSED", tip(path))
+    entry["closedAt"] = None
+    gh.answer({"feat/x": [entry]})
+
+    [result] = pool.sweep(github=github.GitHub(repo))
+
+    assert result.action == "kept"
+    assert result.reason.endswith("but GitHub did not say when the PR closed")
