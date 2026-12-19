@@ -194,4 +194,7 @@ lockfiles = {lockfiles_toml}  # re-warm a slot only when one of these changes
 run = []                     # run inside a slot at fill and refresh, e.g. ["npm ci"]
 copy = []                    # untracked files copied from the main repo, e.g. [".env"]
 env = true                   # write WARMTREE_SLOT=<n> into the copied env files
+
+[sweep]
+# github = true              # ask GitHub (via gh, if installed) about closed PRs
 """
