@@ -29,7 +29,7 @@ with open(os.environ["FAKE_GH_DATA"]) as f:
     data = json.load(f)
 if "fail" in data:
     print(data["fail"], file=sys.stderr)
-    sys.exit(1)
+    sys.exit(data.get("code", 1))
 if "raw" in data:
     print(data["raw"])
     sys.exit(0)
@@ -48,8 +48,8 @@ class FakeGh:
     def answer(self, prs: dict) -> None:
         self.data.write_text(json.dumps({"prs": prs}))
 
-    def fail(self, message: str) -> None:
-        self.data.write_text(json.dumps({"fail": message}))
+    def fail(self, message: str, code: int = 1) -> None:
+        self.data.write_text(json.dumps({"fail": message, "code": code}))
 
     def raw(self, text: str) -> None:
         self.data.write_text(json.dumps({"raw": text}))
@@ -431,6 +431,52 @@ def test_cli_sweep_says_when_github_was_not_checked(
     err = capsys.readouterr().err
     assert "GitHub not checked (gh failed: no GitHub remote); " in err
     assert "--no-github" in err
+
+
+def test_a_logged_out_gh_is_named_as_such(repo: Path, gh: FakeGh):
+    # gh exits 4 when it has no login, whatever its message says.
+    worked_slot(Pool(repo, Config(size=0)))
+    gh.fail("To get started with GitHub CLI, please run:  gh auth login", code=4)
+    client = github.GitHub(repo)
+
+    Pool(repo, Config(size=0)).sweep(github=client)
+
+    assert client.skipped == "gh is not logged in"
+
+
+def test_cli_sweep_tells_a_logged_out_user_how_to_turn_github_on(
+    repo: Path, gh: FakeGh, capsys, monkeypatch
+):
+    worked_slot(Pool(repo, Config(size=0)))
+    gh.fail("To get started with GitHub CLI, please run:  gh auth login", code=4)
+    monkeypatch.chdir(repo)
+
+    assert main(["sweep", "--dry-run"]) == 0
+
+    err = capsys.readouterr().err
+    assert (
+        "GitHub not checked: gh is not logged in. Run `gh auth login` so sweep "
+        "can also free slots whose PR was closed or merged on GitHub. "
+        "To stop asking: --no-github"
+    ) in err
+
+
+def test_cli_sweep_tells_a_user_without_gh_where_to_get_it(
+    repo: Path, capsys, monkeypatch
+):
+    monkeypatch.setattr(github, "GH", "warmtree-test-no-such-gh")
+    worked_slot(Pool(repo, Config(size=0)))
+    monkeypatch.chdir(repo)
+
+    assert main(["sweep", "--dry-run"]) == 0
+
+    err = capsys.readouterr().err
+    assert (
+        "GitHub not checked: gh is not installed. Install the GitHub CLI "
+        "(https://cli.github.com/) and run `gh auth login` so sweep can also "
+        "free slots whose PR was closed or merged on GitHub. "
+        "To stop asking: --no-github"
+    ) in err
 
 
 def test_cli_sweep_says_nothing_about_github_when_no_slot_needed_it(
