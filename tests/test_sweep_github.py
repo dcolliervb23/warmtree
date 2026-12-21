@@ -447,6 +447,7 @@ def test_a_logged_out_gh_is_named_as_such(repo: Path, gh: FakeGh):
 def test_cli_sweep_tells_a_logged_out_user_how_to_turn_github_on(
     repo: Path, gh: FakeGh, capsys, monkeypatch
 ):
+    run_git("remote", "add", "origin", "https://github.com/example/app.git", cwd=repo)
     worked_slot(Pool(repo, Config(size=0)))
     gh.fail("To get started with GitHub CLI, please run:  gh auth login", code=4)
     monkeypatch.chdir(repo)
@@ -465,6 +466,7 @@ def test_cli_sweep_tells_a_user_without_gh_where_to_get_it(
     repo: Path, capsys, monkeypatch
 ):
     monkeypatch.setattr(github, "GH", "warmtree-test-no-such-gh")
+    run_git("remote", "add", "origin", "git@github.com:example/app.git", cwd=repo)
     worked_slot(Pool(repo, Config(size=0)))
     monkeypatch.chdir(repo)
 
@@ -477,6 +479,45 @@ def test_cli_sweep_tells_a_user_without_gh_where_to_get_it(
         "free slots whose PR was closed or merged on GitHub. "
         "To stop asking: --no-github"
     ) in err
+
+
+def test_cli_sweep_does_not_send_a_repo_hosted_elsewhere_to_github(
+    repo: Path, gh: FakeGh, capsys, monkeypatch
+):
+    # gh asks for a login before it looks at the remote; logging in would
+    # free nothing here.
+    run_git("remote", "add", "origin", "https://gitlab.com/example/app.git", cwd=repo)
+    worked_slot(Pool(repo, Config(size=0)))
+    gh.fail("To get started with GitHub CLI, please run:  gh auth login", code=4)
+    monkeypatch.chdir(repo)
+
+    assert main(["sweep", "--dry-run"]) == 0
+
+    err = capsys.readouterr().err
+    assert "GitHub not checked (gh is not logged in); " in err
+    assert "gh auth login" not in err
+    assert "cli.github.com" not in err
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://github.com/example/app.git", True),
+        ("git@github.com:example/app.git", True),
+        ("ssh://git@ssh.github.com:443/example/app.git", True),
+        ("https://gitlab.com/example/app.git", False),
+        ("https://notgithub.com/example/app.git", False),
+        ("https://example.com/github.com/app.git", False),
+    ],
+)
+def test_on_github_reads_the_remote_host(repo: Path, url: str, expected: bool):
+    run_git("remote", "add", "origin", url, cwd=repo)
+
+    assert github.on_github(repo) is expected
+
+
+def test_on_github_is_false_without_a_remote(repo: Path):
+    assert github.on_github(repo) is False
 
 
 def test_cli_sweep_says_nothing_about_github_when_no_slot_needed_it(
