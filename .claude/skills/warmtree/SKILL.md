@@ -194,7 +194,8 @@ abandoned.
 | `released: <slot> (<branch>): PR #N merged on GitHub; branch kept` | GitHub merged the PR in a way git cannot prove (for example, edits made while merging). | Nothing. Ask the user before deleting the branch. |
 | `kept <slot>: PR #N ..., but holds ignored files sweep cannot rebuild: <files>`, `..., but it is an adopted worktree...`, `..., but its branch changes .gitignore...`, or `..., but could not be inspected: <error>` | GitHub calls the branch done, but the slot holds files only it has, or lives in a folder the user chose. | Tell the user; they decide whether to keep the files and release the slot (`warmtree release <branch>`). |
 | `kept <slot>: PR #N ..., but the slot was taken or used after the PR closed` or `..., but GitHub did not say when the PR closed` | Someone picked the branch back up after the PR closed, so `sweep` leaves it. | Nothing. |
-| `GitHub not checked (<reason>); slots from then on were judged by git alone...` | `gh` is missing, not logged in, the remote is not on GitHub, or the call failed, so `sweep` judged by git alone. | Nothing; sweep's other results stand. Mention it to the user if a slot they expected to be freed stayed. |
+| ``GitHub not checked: gh is not logged in. Run `gh auth login`...`` or `GitHub not checked: gh is not installed. Install the GitHub CLI...` | `sweep` could not ask GitHub, so slots whose PR was closed or merged on GitHub stayed taken. | Tell the user that logging in (or installing `gh`) would let sweep free those slots, and that `--no-github` stops the note. Do not run `gh auth login` yourself: it is interactive and signs the user in. |
+| `GitHub not checked (<reason>); slots from then on were judged by git alone...` | The remote is not on GitHub, or the `gh` call failed or timed out, so `sweep` judged by git alone. | Nothing; sweep's other results stand. Mention it to the user if a slot they expected to be freed stayed. |
 | `skipped <slot> (<branch>): <git error>` | Releasing that slot failed; sweep moved on to the rest. | Show the user the error; retry `warmtree release <branch>` once it is fixed. |
 | ``slot-N is no longer a working tree of this repository; run `warmtree doctor` `` or `slot-N directory is missing` | The slot's folder was deleted or replaced outside warmtree. | Run `warmtree doctor` and show the user its report; ask before `--fix`. |
 | `kept branch <x>: it has commits that are not merged` or `kept branch <x>: it is the base branch` | `release` returned the slot but kept the branch on purpose. | Nothing; never delete the branch yourself. Ask the user before deleting an unmerged branch. |
@@ -248,7 +249,8 @@ branch's newest PR was closed or merged on GitHub, keeping the branch;
 `--no-github` turns that off. A closed PR is not always abandoned work:
 before a real sweep, show the user every `PR #N closed without merging`
 line from the dry run, and add `--no-github` if they are still working on
-any of those branches.
+any of those branches. If sweep says `gh` is missing or not logged in, tell
+the user what that lookup would free; signing in is theirs to do.
 A slot taken under a placeholder is judged by the branch it has checked
 out once the placeholder branch is gone and commits were made on the
 checked-out one. Worktrees your tools create inside a slot are removed by sweep
