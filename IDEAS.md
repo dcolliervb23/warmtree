@@ -145,3 +145,39 @@ Append here instead of expanding DESIGN.md.
       `merge-tree --write-tree`; gc removes them.
     - `test_a_commit_whose_creation_entry_expired_is_not_untouched` passes
       through the moved-HEAD check, not the first-entry check it names.
+
+## sweep's GitHub lookup: slots it keeps that it could free (from PR #36 review)
+
+- A `copy` file inside a folder git ignores whole (`secrets/` holding
+  `secrets/dev.json`) is reported as the folder, which never matches an
+  as-warmed copy, so such slots always stay. Treat the folder as warmed
+  when every file in it is an as-warmed copy.
+- Ordinary tool leftovers (`.coverage`, `.idea/`, `.eslintcache`,
+  `*.tsbuildinfo`, a global gitignore's `.DS_Store`) keep a slot under
+  "needs you". Safe, but in many repos the lookup will rarely free a slot.
+- A hand-made file inside a whole-ignored build folder (`build/.env`) is
+  not seen, as with `--detached`; it is not deleted, but stays for the
+  next taker.
+
+## sweep's PR lookup on hosts other than GitHub
+
+Today only GitHub is asked, through `gh`. On other hosts sweep goes by git
+alone. Git already catches merges, fast-forwards, and squash merges whose
+exact change is on base. What these users miss is a PR closed without
+merging, and a merge whose change was edited while merging; they release
+those slots by hand.
+
+- GitLab, through `glab`, is the first candidate. `glab` can list a
+  branch's merge requests as JSON. Its field names, states, fork marker,
+  and the exit code it gives without a login all differ from `gh`, and
+  each must be checked against the real tool, as `gh`'s exit code 4 was.
+  Build it only when someone with a GitLab project asks for it and can
+  try it on that project.
+- The seam is `warmtree/github.py`: a class whose `pull_requests(branch)`
+  returns a list of `PullRequest` or None, plus `on_github` to decide when
+  the login advice applies. A second host would provide the same two
+  things, and sweep would pick one by the remote's host.
+- Bitbucket is out. It has no official CLI, so warmtree would have to call
+  its REST API with the user's credentials. That breaks two rules: outside
+  tools may only add answers, and warmtree holds no secrets.
+- Azure DevOps (`az repos pr list`) and others: the same bar as GitLab.

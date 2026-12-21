@@ -36,6 +36,9 @@ class Config:
     # How long surplus ready slots may sit unused before refresh trims the
     # pool back down to `size`. "off" keeps every slot forever.
     shrink_after: str = "14d"
+    # Whether sweep may ask GitHub, through `gh` when it is installed, about
+    # slots whose PR was closed or merged in a way git cannot prove.
+    github: bool = True
 
 
 # Which keys live in which table, and the TOML type each must have.
@@ -52,6 +55,7 @@ _SCHEMA: dict[str, dict[str, type]] = {
         "shrink_after": str,
     },
     "warm": {"run": list, "copy": list, "env": bool},
+    "sweep": {"github": bool},
 }
 
 
@@ -190,4 +194,7 @@ lockfiles = {lockfiles_toml}  # re-warm a slot only when one of these changes
 run = []                     # run inside a slot at fill and refresh, e.g. ["npm ci"]
 copy = []                    # untracked files copied from the main repo, e.g. [".env"]
 env = true                   # write WARMTREE_SLOT=<n> into the copied env files
+
+# [sweep]                    # uncomment both lines to change this
+# github = true              # ask GitHub (via gh, if installed) about closed PRs
 """

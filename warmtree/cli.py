@@ -17,6 +17,7 @@ from pathlib import Path
 from warmtree import __version__, config, git, skill
 from warmtree.config import CONFIG_NAME, ConfigError
 from warmtree.git import GitError
+from warmtree.github import HOW_TO_ENABLE, GitHub, on_github
 from warmtree.pool import REFRESH_STAMP, Pool, PoolError, Slot
 from warmtree.warm import WarmError
 
@@ -300,6 +301,17 @@ def build_parser() -> argparse.ArgumentParser:
         "of base are removed, unless they are locked, mid-operation, hold "
         "commits or nested repositories only they have, hold ignored files "
         "that are not dependency or build folders, or moved in the last 14 days. "
+        "When gh is installed and logged in, sweep also asks GitHub about "
+        "taken slots git cannot judge: a slot whose branch's newest PR was "
+        "closed without merging, or merged in a way git cannot prove, is "
+        "released if no PR for the branch is open and the branch has no "
+        "commits that PR lacks. The branch is always kept. Such a slot "
+        "stays taken if it holds ignored files sweep cannot rebuild, was "
+        "taken or used after the PR closed, or was adopted. PRs opened from "
+        "a fork are not looked up. Without gh, or when it fails, sweep says "
+        "so once and judges by git alone; when gh is missing or not logged "
+        "in and a remote is on github.com, that note says how to turn the "
+        "lookup on. "
         "With --dry-run nothing changes: sweep lists what it would clean up, "
         "what needs you, and what is still in flight.",
         epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
@@ -322,6 +334,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="change nothing; list what sweep would clean up, what needs you, "
         "and what is still in flight",
+    )
+    sweep.add_argument(
+        "--no-github",
+        action="store_true",
+        help="do not ask GitHub about PRs; judge by git alone (or set "
+        "github = false under [sweep] in .warmtree.toml)",
     )
     sweep.set_defaults(func=cmd_sweep)
 
@@ -759,8 +777,9 @@ def print_sweep_plan(results: list) -> None:
         if group == "in-flight" and any(i.reason == "not merged" for i in items):
             print(
                 "  (squash-merged branches show here when the squash was "
-                "edited while merging, or when the worktree is not a slot; "
-                "release those yourself once you confirm)"
+                "edited while merging, or when the worktree is not a slot, "
+                "and so do branches whose PR is still open or GitHub was not "
+                "asked about; release those yourself once you confirm)"
             )
     if not results:
         print("nothing to sweep")
@@ -768,9 +787,29 @@ def print_sweep_plan(results: list) -> None:
 
 
 def cmd_sweep(args: argparse.Namespace) -> int:
-    results = _pool().sweep(
-        fetch=args.fetch, detached=args.detached, dry_run=args.dry_run
+    pool = _pool()
+    client = None
+    if pool.config.github and not args.no_github:
+        client = GitHub(pool.repo_root)
+    results = pool.sweep(
+        fetch=args.fetch, detached=args.detached, dry_run=args.dry_run, github=client
     )
+    if client is not None and client.skipped is not None:
+        stop = (
+            "To stop asking: --no-github, or github = false under [sweep] "
+            "in .warmtree.toml"
+        )
+        how = HOW_TO_ENABLE.get(client.skipped)
+        if how is not None and on_github(pool.repo_root):
+            note(
+                f"GitHub not checked: {client.skipped}. {how} so sweep can "
+                f"also free slots whose PR was closed or merged on GitHub. {stop}"
+            )
+        else:
+            note(
+                f"GitHub not checked ({client.skipped}); slots from then on "
+                f"were judged by git alone. {stop}"
+            )
     if args.dry_run:
         print_sweep_plan(results)
         return 0
@@ -792,6 +831,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             item.reason.startswith("detached HEAD, merged")
             or item.reason.startswith("nested in ")
             or ", but nested worktree " in item.reason
+            or item.reason.startswith("PR #")
         ):
             note(f"kept {item.name}: {item.reason}")
     kept = sum(1 for item in results if item.action == "kept")

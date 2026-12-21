@@ -18,11 +18,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from warmtree import git, warm
 from warmtree.config import Config, pool_dir
 from warmtree.config import interval_seconds as config_interval
+from warmtree.github import GitHub
 from warmtree.lock import FileLock
 
 STATE_FILE = "state.json"
@@ -264,6 +265,13 @@ class Swept:
         ):
             if self.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days"):
                 return "in-flight"
+            return "needs-you"
+        if self.reason.startswith("PR #") and (
+            ", but holds ignored files " in self.reason
+            or ", but it is an adopted worktree" in self.reason
+            or ", but could not be inspected: " in self.reason
+            or ", but its branch changes .gitignore" in self.reason
+        ):
             return "needs-you"
         if "(sweep --detached removes it)" in self.reason:
             return "with-detached"
@@ -663,7 +671,11 @@ class Pool:
             return slot
 
     def sweep(
-        self, fetch: bool = False, detached: bool = False, dry_run: bool = False
+        self,
+        fetch: bool = False,
+        detached: bool = False,
+        dry_run: bool = False,
+        github: GitHub | None = None,
     ) -> list["Swept"]:
         """Fold finished work back into the pool.
 
@@ -683,6 +695,11 @@ class Pool:
         With dry_run=True nothing in the pool or any worktree changes (fetch
         still updates origin's refs); the results say what a real sweep
         would do, from the same checks.
+
+        With a GitHub client, a taken slot git cannot judge is also freed
+        when its branch's newest PR was closed or merged on GitHub and the
+        branch holds nothing that PR did not. The branch is always kept:
+        GitHub never decides that anything is deleted.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -753,6 +770,22 @@ class Pool:
                 results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
                 continue
             why = landed(branch)
+            if why is None and github is not None:
+                done = self._done_on_github(github, branch)
+                if done is not None:
+                    why, closed_at = done
+                    try:
+                        blocker = self._github_blocker(
+                            slot, branch, base_ref, closed_at
+                        )
+                    except (git.GitError, OSError) as exc:
+                        blocker = f"could not be inspected: {exc}"
+                    if blocker is not None:
+                        reason = f"{why}, but {blocker}"
+                        results.append(
+                            Swept(slot.name, branch, "kept", reason, taken_as)
+                        )
+                        continue
             if why is None:
                 results.append(Swept(slot.name, branch, "kept", "not merged", taken_as))
                 continue
@@ -903,6 +936,82 @@ class Pool:
             reason = f"nested in {slot.name}, untouched since created"
             results.append(Swept(label, branch, "removed", reason))
         return results, stays
+
+    def _done_on_github(
+        self, github: GitHub, branch: str
+    ) -> tuple[str, str | None] | None:
+        """Why GitHub says `branch` is done, and when its PR closed; or None.
+
+        Done means the newest PR for the branch from this repository (not a
+        fork that happens to use the same name) is closed or merged, no PR
+        for it is open, and the local branch holds no commit that PR head
+        lacks: whatever was here is on GitHub under the PR.
+        """
+        prs = github.pull_requests(branch)
+        if not prs:
+            return None
+        ours = [pr for pr in prs if not pr.from_fork]
+        if not ours or any(pr.state == "OPEN" for pr in ours):
+            return None
+        newest = max(ours, key=lambda pr: pr.number)
+        if not git.is_ancestor(self.repo_root, branch, newest.head):
+            return None  # commits made here after the PR, or a head we lack
+        if newest.state == "MERGED":
+            why = f"PR #{newest.number} merged on GitHub; branch kept"
+        elif newest.state == "CLOSED":
+            why = f"PR #{newest.number} closed without merging; branch kept"
+        else:
+            return None
+        return why, newest.closed_at
+
+    def _github_blocker(
+        self, slot: Slot, branch: str, base_ref: str, closed_at: str | None
+    ) -> str | None:
+        """Why a slot GitHub calls done must stay taken anyway, or None.
+
+        Git never proved this branch landed, so the slot may still be
+        someone's workspace: one taken again to redo the work, a folder the
+        user chose, or files only the slot has. Releasing keeps the branch
+        but not those, and refresh overwrites copied files.
+        """
+        path = Path(slot.path)
+        if not path.is_dir() or not git.owns_worktree(self.repo_root, path):
+            return None  # release's own refusal names this, and sweep goes on
+        if path.resolve() != (self.dir / slot.name).resolve():
+            return "it is an adopted worktree; release it yourself if it is done"
+        closed = _parse_time(closed_at)
+        if closed is None:
+            return "GitHub did not say when the PR closed"
+        taken = _parse_time(slot.lease_since)
+        if git.head_moved_at(path) > closed or (taken is not None and taken > closed):
+            return "the slot was taken or used after the PR closed"
+        # Release checks out base and cleans untracked files. Base already
+        # carries a landed branch's ignore rules; a closed one's it may not,
+        # so a folder only the branch ignores would be deleted.
+        changed = git.changed_since_fork(self.repo_root, base_ref, branch)
+        if any(PurePosixPath(name).name == ".gitignore" for name in changed):
+            return (
+                "its branch changes .gitignore, so release could delete files "
+                "only the branch ignores"
+            )
+        as_warmed = {
+            PurePosixPath(name).as_posix()
+            for name in self.config.copy
+            if warm.copied_as_warmed(
+                self.repo_root, path, name, slot.number, self.config.env
+            )
+        }
+        precious = [
+            p
+            for p in git.ignored_paths(path)
+            if not _rebuildable(p) and p not in as_warmed
+        ]
+        if precious:
+            named = ", ".join(precious[:3])
+            if len(precious) > 3:
+                named += f" and {len(precious) - 3} more"
+            return f"holds ignored files sweep cannot rebuild: {named}"
+        return None
 
     def _renamed_to(self, slot: Slot) -> str | None:
         """The branch a taken slot now holds, if its recorded branch is gone.
@@ -1526,6 +1635,16 @@ def _scratch_name(repo_root: Path) -> str:
         if not git.branch_exists(repo_root, candidate):
             return candidate
     raise PoolError("could not find a free scratch branch name")
+
+
+def _parse_time(value: str | None) -> float | None:
+    """An ISO 8601 time as a Unix timestamp, or None if absent or unreadable."""
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
 
 
 def _now() -> str:

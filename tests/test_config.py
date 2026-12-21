@@ -123,3 +123,13 @@ def test_copy_entries_must_stay_inside_the_repo(entry: str):
 def test_a_windows_absolute_copy_entry_is_an_error(entry: str):
     with pytest.raises(ConfigError, match="copy"):
         config.parse(f'[warm]\ncopy = ["{entry}"]\n')
+
+
+def test_starter_toml_opens_only_tables_older_versions_know():
+    # Versions before [sweep] existed reject any table they do not know, so
+    # a starter file shared with a teammate on an older warmtree must keep
+    # new tables commented out until the user turns them on.
+    text = config.starter_toml([])
+    opened = [line for line in text.splitlines() if line.startswith("[")]
+    assert opened == ["[pool]", "[warm]"]
+    assert "# [sweep]" in text
