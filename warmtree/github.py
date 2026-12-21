@@ -8,10 +8,13 @@ caller treats None as "GitHub does not know", never as "nothing there".
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
+
+from warmtree import git
 
 GH = "gh"  # the command; tests point this at a fake
 TIMEOUT_SECONDS = 20
@@ -20,7 +23,8 @@ AUTH_REQUIRED = 4  # gh's exit code when it has no login
 
 NOT_INSTALLED = "gh is not installed"
 NOT_LOGGED_IN = "gh is not logged in"
-# For the reasons a person can fix, what turns the lookup on.
+# For the reasons a person can fix, what turns the lookup on. Shown only
+# when a remote is on GitHub: gh asks for a login before it reads the remote.
 HOW_TO_ENABLE = {
     NOT_INSTALLED: (
         "Install the GitHub CLI (https://cli.github.com/) and run `gh auth login`"
@@ -107,6 +111,28 @@ class GitHub:
         except (ValueError, KeyError, TypeError):
             self.skipped = "gh answered with something warmtree cannot read"
             return None
+
+
+# The host of a remote URL: scheme://[user@]host[:port]/... or [user@]host:path
+_URL_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)", re.IGNORECASE)
+_SCP_HOST = re.compile(r"^(?:[^@/]*@)?([^/:]+):")
+
+
+def on_github(repo: Path) -> bool:
+    """Whether any remote of `repo` is hosted on github.com."""
+    try:
+        listing = git.run(["config", "--get-regexp", r"^remote\..*\.url$"], cwd=repo)
+    except git.GitError:
+        return False  # no remotes at all
+    for line in listing.splitlines():
+        url = line.partition(" ")[2]
+        match = _URL_HOST.match(url) or _SCP_HOST.match(url)
+        if match is None:
+            continue
+        host = match.group(1).lower()
+        if host == "github.com" or host.endswith(".github.com"):
+            return True
+    return False
 
 
 def _quiet_env() -> dict[str, str]:

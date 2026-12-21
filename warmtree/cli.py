@@ -17,7 +17,7 @@ from pathlib import Path
 from warmtree import __version__, config, git, skill
 from warmtree.config import CONFIG_NAME, ConfigError
 from warmtree.git import GitError
-from warmtree.github import HOW_TO_ENABLE, GitHub
+from warmtree.github import HOW_TO_ENABLE, GitHub, on_github
 from warmtree.pool import REFRESH_STAMP, Pool, PoolError, Slot
 from warmtree.warm import WarmError
 
@@ -310,7 +310,8 @@ def build_parser() -> argparse.ArgumentParser:
         "taken or used after the PR closed, or was adopted. PRs opened from "
         "a fork are not looked up. Without gh, or when it fails, sweep says "
         "so once and judges by git alone; when gh is missing or not logged "
-        "in, that note says how to turn the lookup on. "
+        "in and a remote is on github.com, that note says how to turn the "
+        "lookup on. "
         "With --dry-run nothing changes: sweep lists what it would clean up, "
         "what needs you, and what is still in flight.",
         epilog="onboarding a repo with a pile of old worktrees: warmtree init, "
@@ -799,7 +800,7 @@ def cmd_sweep(args: argparse.Namespace) -> int:
             "in .warmtree.toml"
         )
         how = HOW_TO_ENABLE.get(client.skipped)
-        if how is not None:
+        if how is not None and on_github(pool.repo_root):
             note(
                 f"GitHub not checked: {client.skipped}. {how} so sweep can "
                 f"also free slots whose PR was closed or merged on GitHub. {stop}"
