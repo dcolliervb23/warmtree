@@ -16,6 +16,17 @@ from pathlib import Path
 GH = "gh"  # the command; tests point this at a fake
 TIMEOUT_SECONDS = 20
 PR_LIMIT = 20  # gh lists newest first; one branch rarely has more
+AUTH_REQUIRED = 4  # gh's exit code when it has no login
+
+NOT_INSTALLED = "gh is not installed"
+NOT_LOGGED_IN = "gh is not logged in"
+# For the reasons a person can fix, what turns the lookup on.
+HOW_TO_ENABLE = {
+    NOT_INSTALLED: (
+        "Install the GitHub CLI (https://cli.github.com/) and run `gh auth login`"
+    ),
+    NOT_LOGGED_IN: "Run `gh auth login`",
+}
 
 
 @dataclass(frozen=True)
@@ -40,7 +51,7 @@ class GitHub:
             return None
         command = shutil.which(GH)
         if command is None:
-            self.skipped = "gh is not installed"
+            self.skipped = NOT_INSTALLED
             return None
         args = [
             command,
@@ -72,6 +83,9 @@ class GitHub:
             return None
         except OSError as exc:
             self.skipped = f"gh could not run: {exc}"
+            return None
+        if result.returncode == AUTH_REQUIRED:
+            self.skipped = NOT_LOGGED_IN
             return None
         if result.returncode != 0:
             lines = result.stderr.strip().splitlines() or [
