@@ -296,7 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
         "made on that branch. Worktrees a tool made inside a slot are "
         "removed when nothing was done in them since they were made and they "
         "pass the checks below; the rest are listed, and a merged slot "
-        "still holding one is not released. With --detached, clean hand-made "
+        "still holding one is not released. One whose commit is finished "
+        "work (on base, on the slot's merged or squash-merged branch, or in "
+        "a PR GitHub shows merged or closed, whose head GitHub keeps) goes "
+        "once it is an hour old, without the 14-day wait. With --detached, "
+        "clean hand-made "
         "worktrees parked on a detached HEAD whose commit is an ancestor "
         "of base are removed, unless they are locked, mid-operation, hold "
         "commits or nested repositories only they have, hold ignored files "
@@ -321,7 +325,8 @@ def build_parser() -> argparse.ArgumentParser:
     sweep.add_argument(
         "--fetch",
         action="store_true",
-        help="fetch origin first, so branches merged only upstream count",
+        help="fetch origin first, so branches merged only upstream count; "
+        "also fetches a closed PR's head that this clone never received",
     )
     sweep.add_argument(
         "--detached",
