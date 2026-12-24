@@ -810,7 +810,13 @@ class Pool:
                 if head is not None:
                     branch, taken_as = head, slot.branch
             verdicts = _SlotVerdicts(
-                self, branch if branch != base_branch else None, landed, github, fetch
+                self,
+                slot,
+                branch if branch != base_branch else None,
+                base_ref,
+                landed,
+                github,
+                fetch,
             )
             found, stays = self._sweep_nested(
                 slot, trees, dry_run, base_ref, verdicts, github
@@ -971,11 +977,16 @@ class Pool:
         stay with it. A tree that is gone or not ours is left to doctor.
         """
 
+        # Where new work starts is not finished work: the newest base, here
+        # or upstream, and the commit the slot was parked on.
+        starts = {git.rev_parse(self.repo_root, base_ref), slot.parked}
+        if git.ref_exists(self.repo_root, self.base()):
+            starts.add(git.rev_parse(self.repo_root, self.base()))
+
         def finished_here(commit: str) -> str | None:
-            # The newest base is where new work starts, not finished work.
-            if git.is_ancestor(self.repo_root, commit, base_ref) and commit != (
-                git.rev_parse(self.repo_root, base_ref)
-            ):
+            if commit in starts or not verdicts.settled():
+                return None
+            if git.is_ancestor(self.repo_root, commit, base_ref):
                 return "its commit is on base"
             branch = verdicts.branch
             if branch is None or not git.is_ancestor(self.repo_root, commit, branch):
@@ -988,22 +999,8 @@ class Pool:
             return None
 
         def finished_on_github(commit: str) -> str | None:
-            if github is None:
+            if github is None or commit in starts or not verdicts.settled():
                 return None
-            branch = verdicts.branch
-            if branch is not None and git.is_ancestor(self.repo_root, commit, branch):
-                done = verdicts.on_github()
-                # A branch taken up again after its PR closed is live work,
-                # and so are the trees made for it.
-                if (
-                    done is not None
-                    and self._used_after_close(slot, done[1].closed_at) is None
-                ):
-                    pr = done[1]
-                    return (
-                        f"its commit is on {branch}, which is "
-                        f"{_closed_as(pr.state)} on GitHub (PR #{pr.number})"
-                    )
             prs = github.pull_requests_with_commit(commit)
             if not prs or any(pr.state == "OPEN" for pr in prs):
                 return None
@@ -1774,13 +1771,17 @@ class _SlotVerdicts:
     def __init__(
         self,
         pool: "Pool",
+        slot: Slot,
         branch: str | None,
+        base_ref: str,
         landed: Callable[[str], str | None],
         github: GitHub | None,
         fetch: bool,
     ) -> None:
         self.pool = pool
+        self.slot = slot
         self.branch = branch  # None for a ready slot or one on base
+        self._base_ref = base_ref
         self._landed = landed
         self._github = github
         self._fetch = fetch
@@ -1788,6 +1789,37 @@ class _SlotVerdicts:
         self._git_answer: str | None = None
         self._asked_github = False
         self._github_answer: tuple[str, PullRequest] | None = None
+        self._settled: bool | None = None
+
+    def settled(self) -> bool:
+        """Whether nobody is working in the slot: it waits in the pool, or
+        this sweep would release it. Only then may the trees inside it go
+        early; a live slot's trees may be its workspace, so they wait."""
+        if self._settled is None:
+            try:
+                self._settled = self._judge_settled()
+            except (git.GitError, OSError):
+                self._settled = False
+        return self._settled
+
+    def _judge_settled(self) -> bool:
+        if self.slot.state in REFRESHABLE:
+            return True
+        if self.slot.state != "taken" or self.branch is None:
+            return False
+        if self.landed() is None:
+            done = self.on_github()
+            if done is None:
+                return False
+            blocker = self.pool._github_blocker(
+                self.slot, self.branch, self._base_ref, done[1].closed_at
+            )
+            if blocker is not None:
+                return False
+        # Release's own refusal covers a dirty slot and one a live session
+        # holds.
+        refusal = self.pool._release_refusal(replace(self.slot, branch=self.branch))
+        return refusal is None
 
     def landed(self) -> str | None:
         """Why git says the branch landed, or None."""
