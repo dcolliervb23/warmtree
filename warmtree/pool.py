@@ -166,19 +166,22 @@ def _nested_verdict(
     since squashed and deleted); that commit is someone else's, not work
     made here, so it does not keep the tree.
 
-    Once that commit is finished work (on base, on the slot's own finished
-    branch, or in a PR GitHub calls merged or closed, whose head GitHub
-    keeps), removing the tree loses nothing: the 14-day wait and the
-    held-by-a-ref check are both answered, and the tree goes once it is
-    an hour old. GitHub is asked only about a tree git alone would keep.
+    Once a detached tree's commit is finished work (on base behind its tip,
+    on the slot's own finished branch, or in a PR GitHub calls merged or
+    closed, whose head GitHub keeps), removing the tree loses nothing: the
+    14-day wait and the held-by-a-ref check are both answered, and the tree
+    goes once it is an hour old. GitHub is asked only about a tree git alone would keep.
     """
     if not git.untouched_since_created(path):
         return "may hold work made inside it", None
     hard = _detached_blocker(repo, path, check_stranded=False, check_idle=False)
     if hard is not None:
         return hard, None
+    # Only a detached tree checks out someone else's commit to read it. A
+    # tree on a branch of its own is a workspace, even before its first edit.
+    detached = git.head_branch(path) is None
     commit = git.rev_parse(path, "HEAD")
-    finished = finished_here(commit)
+    finished = finished_here(commit) if detached else None
     if finished is None:
         # A HEAD history that starts at creation, with HEAD still at the
         # commit the tree was made at, proves no commit was made here. Once
@@ -193,7 +196,7 @@ def _nested_verdict(
             waiting = f"was used within the last {DETACHED_IDLE_DAYS} days"
         if waiting is None:
             return None, None
-        finished = finished_on_github(commit)
+        finished = finished_on_github(commit) if detached else None
         if finished is None:
             return waiting, None
     if _idle_seconds(path) < FINISHED_IDLE_SECONDS:
@@ -741,8 +744,10 @@ class Pool:
 
         With a GitHub client, a taken slot git cannot judge is also freed
         when its branch's newest PR was closed or merged on GitHub and the
-        branch holds nothing that PR did not. The branch is always kept:
-        GitHub never decides that anything is deleted.
+        branch holds nothing that PR did not. The branch is always kept.
+        GitHub's answer may also remove an untouched review tree whose commit
+        sits in a finished PR; it never decides that a branch, or a commit
+        only this clone has, is deleted.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -967,7 +972,10 @@ class Pool:
         """
 
         def finished_here(commit: str) -> str | None:
-            if git.is_ancestor(self.repo_root, commit, base_ref):
+            # The newest base is where new work starts, not finished work.
+            if git.is_ancestor(self.repo_root, commit, base_ref) and commit != (
+                git.rev_parse(self.repo_root, base_ref)
+            ):
                 return "its commit is on base"
             branch = verdicts.branch
             if branch is None or not git.is_ancestor(self.repo_root, commit, branch):
@@ -985,7 +993,12 @@ class Pool:
             branch = verdicts.branch
             if branch is not None and git.is_ancestor(self.repo_root, commit, branch):
                 done = verdicts.on_github()
-                if done is not None:
+                # A branch taken up again after its PR closed is live work,
+                # and so are the trees made for it.
+                if (
+                    done is not None
+                    and self._used_after_close(slot, done[1].closed_at) is None
+                ):
                     pr = done[1]
                     return (
                         f"its commit is on {branch}, which is "
@@ -1081,12 +1094,9 @@ class Pool:
             return None  # release's own refusal names this, and sweep goes on
         if path.resolve() != (self.dir / slot.name).resolve():
             return "it is an adopted worktree; release it yourself if it is done"
-        closed = _parse_time(closed_at)
-        if closed is None:
-            return "GitHub did not say when the PR closed"
-        taken = _parse_time(slot.lease_since)
-        if git.head_moved_at(path) > closed or (taken is not None and taken > closed):
-            return "the slot was taken or used after the PR closed"
+        used = self._used_after_close(slot, closed_at)
+        if used is not None:
+            return used
         # Release checks out base and cleans untracked files. Base already
         # carries a landed branch's ignore rules; a closed one's it may not,
         # so a folder only the branch ignores would be deleted.
@@ -1113,6 +1123,17 @@ class Pool:
             if len(precious) > 3:
                 named += f" and {len(precious) - 3} more"
             return f"holds ignored files sweep cannot rebuild: {named}"
+        return None
+
+    def _used_after_close(self, slot: Slot, closed_at: str | None) -> str | None:
+        """Why a slot looks in use since its PR closed, or None."""
+        closed = _parse_time(closed_at)
+        if closed is None:
+            return "GitHub did not say when the PR closed"
+        taken = _parse_time(slot.lease_since)
+        moved = git.head_moved_at(Path(slot.path))
+        if moved > closed or (taken is not None and taken > closed):
+            return "the slot was taken or used after the PR closed"
         return None
 
     def _renamed_to(self, slot: Slot) -> str | None:
