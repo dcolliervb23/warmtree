@@ -493,6 +493,27 @@ def fetch(repo: Path) -> None:
         run(["fetch", "--quiet", "origin"], cwd=repo)
 
 
+def has_commit(repo: Path, sha: str) -> bool:
+    """Whether this clone holds commit `sha`."""
+    try:
+        run(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo)
+    except GitError:
+        return False
+    return True
+
+
+def fetch_pull_head(repo: Path, number: int) -> None:
+    """Fetch GitHub's refs/pull/<number>/head from origin, creating no ref.
+
+    The commits arrive for git to read; nothing local points at them, so
+    no branch appears and gc may drop them later. A repo without an origin
+    is a quiet no-op, as with fetch().
+    """
+    remotes = run(["remote"], cwd=repo).splitlines()
+    if "origin" in remotes:
+        run(["fetch", "--quiet", "origin", f"refs/pull/{number}/head"], cwd=repo)
+
+
 def checkout_tracking_branch(path: Path, branch: str) -> None:
     """Create `branch` from origin/`branch` and track it, like checkout's DWIM."""
     run(["checkout", "--quiet", "--track", f"origin/{branch}"], cwd=path)
