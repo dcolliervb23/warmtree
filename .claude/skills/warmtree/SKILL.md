@@ -257,8 +257,10 @@ A slot taken under a placeholder is judged by the branch it has checked
 out once the placeholder branch is gone and commits were made on the
 checked-out one. Worktrees your tools create inside a slot are removed by sweep
 only when untouched since they were made, and either idle for 14 days or, for
-a detached checkout, an hour old with its commit finished (on base, on the
-slot's finished branch, or in a PR merged or closed on GitHub); never leave
+a detached checkout in a slot nobody works in (waiting, or released by this
+sweep), an hour old with its commit finished (on base behind its newest
+commit, on the slot's finished branch, or in a PR merged or closed on
+GitHub); trees in a slot still in use always wait the 14 days. Never leave
 work in one expecting it to survive, and never delete one that sweep kept.
 A detached checkout of finished work can go while a tool still reads it, so
 do not run sweep while a review of an already-merged PR is running. With

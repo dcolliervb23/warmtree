@@ -197,3 +197,11 @@ those slots by hand.
   commit is a merge of base that changes nothing (`git show
   --remerge-diff` is empty), is kept as "not merged". Such a merge is not
   new work; sweep could look past it.
+- A slot whose branch was just taken and has no commits yet sits at
+  base's tip, so git calls it merged, and sweep releases it (found in the
+  finished-reviews PR's review, older than it). A just-taken slot should
+  need a commit of its own, or an older lease, before "merged" frees it.
+- A slot whose PR closed without merging, holding a review tool's trees
+  in an ignored folder, is never "settled", so its trees wait the full
+  14 days even once the PR is closed; the `scratch` setting above would
+  settle it.
