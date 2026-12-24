@@ -181,3 +181,19 @@ those slots by hand.
   its REST API with the user's credentials. That breaks two rules: outside
   tools may only add answers, and warmtree holds no secrets.
 - Azure DevOps (`az repos pr list`) and others: the same bar as GitLab.
+
+## sweep: review trees and the slots that hold them (from the finished-reviews PR)
+
+- `release` does not look for worktrees nested in the slot, so a slot
+  released by hand goes back to ready with a review tool's trees still
+  inside, and the next `take` hands them over. Sweep now removes the
+  finished ones, but release could refuse, or name them, the way sweep
+  keeps a merged slot that holds one.
+- A review tool's own folder (`.loop/` with logs, review notes and a PR
+  body) keeps a slot whose PR closed under "needs you", because sweep
+  cannot know those files are disposable. An opt-in `[sweep] scratch =
+  [".loop/"]` naming folders sweep may discard would let it go.
+- A slot whose branch holds one commit its merged PR lacks, where that
+  commit is a merge of base that changes nothing (`git show
+  --remerge-diff` is empty), is kept as "not merged". Such a merge is not
+  new work; sweep could look past it.

@@ -27,7 +27,10 @@ and warmtree-for-create plus worktrunk-for-everything-else.
 - Outside tools may only add answers. `sweep` asks GitHub through `gh` when
   it is installed, to free slots whose PR was closed; without `gh` it does
   exactly what git alone allows. GitHub's answer frees a slot and keeps its
-  branch; it never decides that anything is deleted.
+  branch, or removes a tree nested in a slot that nothing was done in and
+  whose commit sits in a PR GitHub shows merged or closed (GitHub keeps
+  every PR's head). It never decides that a branch, or a commit only this
+  clone has, is deleted.
 - Stack-agnostic. warmtree never knows what npm or dotnet are. Projects
   declare their own warm commands.
 - Boring, readable Python. Every line should be explainable to a reviewer.
