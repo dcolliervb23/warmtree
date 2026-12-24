@@ -1,0 +1,315 @@
+"""`sweep` removes a review tool's trees once the work they review is finished.
+
+A review tool checks out a PR's commit in a tree nested in a slot, reads
+it, and leaves the tree behind. Nothing is made there. Once that commit is
+on base, on the slot's own finished branch, or inside a PR GitHub calls
+merged or closed, the tree only takes space: GitHub keeps every PR's head,
+so no commit is lost with it. Such a tree goes without the 14-day wait,
+once it is an hour old. A tree reviewing unfinished work still waits.
+"""
+
+# The gh fixture is imported from test_sweep_github and named by each test
+# that uses it, which ruff reads as a redefinition.
+# ruff: noqa: F811
+
+import os
+import time
+from pathlib import Path
+
+from tests.conftest import git as run_git
+from tests.test_sweep_after_gc import gc_expires_reflogs, made_days_ago
+from tests.test_sweep_dry_run import committed_slot
+from tests.test_sweep_github import (
+    FakeGh,
+    gh,  # noqa: F401  (a fixture)
+    hours_ago,
+    pr,
+    pushed,
+    tip,
+    worked_slot,
+)
+from tests.test_sweep_nested import ready_slot, result_for
+from tests.test_sweep_squash import squash_into_main
+from warmtree import git, github
+from warmtree.config import Config
+from warmtree.pool import DETACHED_IDLE_DAYS, Pool
+
+
+def review_tree(
+    repo: Path, slot_path: Path, ref: str, name: str = "r", hours: float = 72
+) -> Path:
+    """A review tool's untouched tree at `ref`, made `hours` ago."""
+    exclude = repo / ".git" / "info" / "exclude"
+    if ".loop/" not in exclude.read_text():
+        with exclude.open("a") as file:
+            file.write(".loop/\n")
+    path = slot_path / ".loop" / "reviews" / name
+    run_git("worktree", "add", "-q", "--detach", str(path), ref, cwd=repo)
+    git_dir = git.git_dir(path)
+    then = time.time() - hours * 3600
+    for file_name in ("HEAD", "commondir", "gitdir", "logs/HEAD"):
+        os.utime(git_dir / file_name, (then, then))
+    return path.resolve()
+
+
+def pr_commit(repo: Path, name: str) -> str:
+    """A commit made on a PR branch that was then deleted, as GitHub's
+    squash merge leaves it: held locally by no branch or tag."""
+    run_git("checkout", "-q", "-b", name, "main", cwd=repo)
+    (repo / f"{name}.txt").write_text(f"{name}\n")
+    run_git("add", ".", cwd=repo)
+    run_git("commit", "-q", "-m", name, cwd=repo)
+    sha = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("checkout", "-q", "main", cwd=repo)
+    run_git("branch", "-q", "-D", name, cwd=repo)
+    return sha
+
+
+def api_pr(number: int, state: str) -> dict:
+    """One entry of GitHub's PRs-for-a-commit answer."""
+    return {
+        "number": number,
+        "state": "open" if state == "OPEN" else "closed",
+        "merged_at": hours_ago(1) if state == "MERGED" else None,
+        "closed_at": None if state == "OPEN" else hours_ago(1),
+        "head": {"sha": "0" * 40},
+    }
+
+
+# Finished by git alone
+
+
+def test_sweep_removes_a_days_old_tree_at_a_commit_on_base(repo: Path):
+    pool, slot_path = ready_slot(repo)
+    tree = review_tree(repo, slot_path, "main")
+
+    result = result_for(pool.sweep(), tree)
+
+    assert (result.action, result.reason) == (
+        "removed",
+        "nested in slot-1, untouched since created; its commit is on base",
+    )
+    assert not tree.exists()
+
+
+def test_sweep_keeps_a_finished_tree_made_within_the_hour(repo: Path):
+    pool, slot_path = ready_slot(repo)
+    tree = review_tree(repo, slot_path, "main", hours=0.1)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert (result.action, result.reason) == (
+        "kept",
+        "nested in slot-1, but was made within the last hour",
+    )
+    assert result.group == "in-flight"
+    assert tree.exists()
+
+
+def test_sweep_removes_a_tree_on_the_slots_squash_merged_branch(repo: Path):
+    pool = Pool(repo, Config(size=0))
+    slot_path = committed_slot(pool, repo, "feat", merged=False)
+    tree = review_tree(repo, slot_path, "feat")
+    squash_into_main(repo, "feat")
+
+    results = pool.sweep()
+
+    assert result_for(results, tree).reason == (
+        "nested in slot-1, untouched since created; "
+        "its commit is on feat, which is squash-merged"
+    )
+    assert not tree.exists()
+    assert [r.action for r in results if r.name == "slot-1"] == ["released"]
+
+
+def test_sweep_still_waits_on_a_tree_reviewing_unfinished_work(repo: Path):
+    pool = Pool(repo, Config(size=0))
+    slot_path = committed_slot(pool, repo, "feat", merged=False)
+    tree = review_tree(repo, slot_path, "feat")
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == (
+        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+    )
+    assert tree.exists()
+
+
+def test_a_finished_tree_with_uncommitted_changes_still_stays(repo: Path):
+    pool, slot_path = ready_slot(repo)
+    tree = review_tree(repo, slot_path, "main")
+    (tree / "notes.txt").write_text("notes\n")
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == "nested in slot-1, but has uncommitted changes"
+    assert (tree / "notes.txt").exists()
+
+
+# Finished on GitHub
+
+
+def test_sweep_removes_a_tree_whose_commit_is_in_a_merged_pr(repo: Path, gh: FakeGh):
+    # A review of PR #950, whose branch was deleted after its squash merge.
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "pr-950")
+    tree = review_tree(repo, slot_path, sha)
+    gh.commits({sha: [api_pr(950, "MERGED")]})
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert (result.action, result.reason) == (
+        "removed",
+        "nested in slot-1, untouched since created; "
+        "its commit is in PR #950, merged on GitHub",
+    )
+    assert not tree.exists()
+
+
+def test_sweep_removes_an_old_tree_whose_history_gc_expired_once_its_pr_merged(
+    repo: Path, gh: FakeGh
+):
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "pr-925")
+    tree = review_tree(repo, slot_path, sha)
+    made_days_ago(tree, 40)
+    gc_expires_reflogs(repo)
+    gh.commits({sha: [api_pr(925, "MERGED")]})
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert result.action == "removed"
+    assert not tree.exists()
+
+
+def test_without_github_a_tree_at_a_commit_no_ref_holds_is_kept(repo: Path):
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "pr-925")
+    tree = review_tree(repo, slot_path, sha)
+    made_days_ago(tree, 40)
+    gc_expires_reflogs(repo)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == "nested in slot-1, but has commits no branch or tag holds"
+    assert tree.exists()
+
+
+def test_sweep_keeps_a_tree_whose_commit_is_also_in_an_open_pr(repo: Path, gh: FakeGh):
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "pr-1424")
+    tree = review_tree(repo, slot_path, sha)
+    gh.commits({sha: [api_pr(1300, "MERGED"), api_pr(1424, "OPEN")]})
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert result.action == "kept"
+    assert result.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days")
+    assert tree.exists()
+
+
+def test_sweep_keeps_a_tree_whose_commit_github_never_saw(repo: Path, gh: FakeGh):
+    # Made here and never pushed: removing the tree would lose it.
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "local-only")
+    tree = review_tree(repo, slot_path, sha)
+    made_days_ago(tree, 40)
+    gc_expires_reflogs(repo)
+    gh.commits({})
+    client = github.GitHub(repo)
+
+    result = result_for(pool.sweep(github=client), tree)
+
+    assert result.reason == "nested in slot-1, but has commits no branch or tag holds"
+    assert tree.exists()
+    assert client.skipped is None  # "never seen" is an answer, not a failure
+
+
+def test_sweep_does_not_ask_github_about_a_tree_git_already_lets_go(
+    repo: Path, gh: FakeGh
+):
+    pool, slot_path = ready_slot(repo)
+    tree = review_tree(repo, slot_path, "main", hours=24 * 30)
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert result.action == "removed"
+    assert gh.calls() == []
+
+
+def test_sweep_removes_a_tree_on_the_slots_branch_whose_pr_closed(
+    repo: Path, gh: FakeGh
+):
+    # GitHub's commit API leaves out PRs closed without merging; the slot's
+    # own branch, which GitHub calls done, covers them.
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    pushed(repo, "feat/x")
+    tree = review_tree(repo, path, "feat/x", hours=12)
+    gh.answer({"feat/x": [pr(1605, "CLOSED", tip(path), closed_at=hours_ago(2))]})
+
+    results = pool.sweep(github=github.GitHub(repo))
+
+    assert result_for(results, tree).reason == (
+        "nested in slot-1, untouched since created; "
+        "its commit is on feat/x, which is closed on GitHub (PR #1605)"
+    )
+    assert not tree.exists()
+
+
+def test_dry_run_predicts_a_finished_tree_and_changes_nothing(repo: Path, gh: FakeGh):
+    pool, slot_path = ready_slot(repo)
+    sha = pr_commit(repo, "pr-950")
+    tree = review_tree(repo, slot_path, sha)
+    gh.commits({sha: [api_pr(950, "MERGED")]})
+
+    planned = result_for(pool.sweep(dry_run=True, github=github.GitHub(repo)), tree)
+
+    assert planned.action == "removed"
+    assert tree.exists()
+
+
+# --fetch brings in a PR head GitHub names but this clone never fetched
+
+
+def pr_head_on_origin(repo: Path, path: Path, number: int) -> str:
+    """Push one more commit than the slot has as refs/pull/<n>/head on
+    origin, the way GitHub keeps a PR's head, without it reaching here."""
+    origin = repo.parent / "origin.git"
+    elsewhere = repo.parent / "elsewhere"
+    run_git("clone", "-q", str(origin), str(elsewhere), cwd=repo.parent)
+    run_git("checkout", "-q", "feat/x", cwd=elsewhere)
+    (elsewhere / "review-fix.txt").write_text("fix\n")
+    run_git("add", ".", cwd=elsewhere)
+    run_git(
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.com",
+        "commit",
+        "-q",
+        "-m",
+        "review fix",
+        cwd=elsewhere,
+    )
+    head = run_git("rev-parse", "HEAD", cwd=elsewhere)
+    run_git("push", "-q", "origin", f"HEAD:refs/pull/{number}/head", cwd=elsewhere)
+    return head
+
+
+def test_sweep_fetch_brings_in_a_merged_pr_head_it_lacked(repo: Path, gh: FakeGh):
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    pushed(repo, "feat/x")
+    head = pr_head_on_origin(repo, path, 1604)
+    gh.answer({"feat/x": [pr(1604, "MERGED", head)]})
+
+    [without] = pool.sweep(dry_run=True, github=github.GitHub(repo))
+    [result] = pool.sweep(fetch=True, github=github.GitHub(repo))
+
+    assert (without.action, without.reason) == ("kept", "not merged")
+    assert (result.action, result.reason) == (
+        "released",
+        "PR #1604 merged on GitHub; branch kept",
+    )
+    assert run_git("branch", "--list", "feat/x", cwd=repo) != ""
