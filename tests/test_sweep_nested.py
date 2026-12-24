@@ -61,7 +61,7 @@ def test_sweep_removes_an_idle_untouched_tree_nested_in_a_ready_slot(repo: Path)
 
     assert (result.action, result.reason) == (
         "removed",
-        "nested in slot-1, untouched since created; its commit is on base",
+        "nested in slot-1, untouched since created",
     )
     assert not tree.exists()
     assert tree not in git.worktree_list(repo)

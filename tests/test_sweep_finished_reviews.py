@@ -28,7 +28,7 @@ from tests.test_sweep_github import (
     tip,
     worked_slot,
 )
-from tests.test_sweep_nested import ready_slot, result_for
+from tests.test_sweep_nested import ready_slot, result_for, unfinished_commit
 from tests.test_sweep_squash import squash_into_main
 from warmtree import git, github
 from warmtree.config import Config
@@ -81,7 +81,9 @@ def api_pr(number: int, state: str) -> dict:
 
 def test_sweep_removes_a_days_old_tree_at_a_commit_on_base(repo: Path):
     pool, slot_path = ready_slot(repo)
-    tree = review_tree(repo, slot_path, "main")
+    reviewed = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "base moved on", cwd=repo)
+    tree = review_tree(repo, slot_path, reviewed)
 
     result = result_for(pool.sweep(), tree)
 
@@ -94,7 +96,9 @@ def test_sweep_removes_a_days_old_tree_at_a_commit_on_base(repo: Path):
 
 def test_sweep_keeps_a_finished_tree_made_within_the_hour(repo: Path):
     pool, slot_path = ready_slot(repo)
-    tree = review_tree(repo, slot_path, "main", hours=0.1)
+    reviewed = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "base moved on", cwd=repo)
+    tree = review_tree(repo, slot_path, reviewed, hours=0.1)
 
     result = result_for(pool.sweep(), tree)
 
@@ -137,7 +141,9 @@ def test_sweep_still_waits_on_a_tree_reviewing_unfinished_work(repo: Path):
 
 def test_a_finished_tree_with_uncommitted_changes_still_stays(repo: Path):
     pool, slot_path = ready_slot(repo)
-    tree = review_tree(repo, slot_path, "main")
+    reviewed = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "base moved on", cwd=repo)
+    tree = review_tree(repo, slot_path, reviewed)
     (tree / "notes.txt").write_text("notes\n")
 
     result = result_for(pool.sweep(), tree)
@@ -313,3 +319,75 @@ def test_sweep_fetch_brings_in_a_merged_pr_head_it_lacked(repo: Path, gh: FakeGh
         "PR #1604 merged on GitHub; branch kept",
     )
     assert run_git("branch", "--list", "feat/x", cwd=repo) != ""
+
+
+# Review round 1: what finished work does not look like
+
+
+def test_a_tree_on_its_own_new_branch_from_base_still_waits(repo: Path):
+    # A sub-agent's workspace, cut from main and not yet edited, is not a
+    # review of finished work.
+    pool = Pool(repo, Config(size=0))
+    slot_path = committed_slot(pool, repo, "feat", merged=False)
+    cut_from = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "base moved on", cwd=repo)
+    tree = slot_path / ".claude" / "worktrees" / "agent-a"
+    run_git("worktree", "add", "-q", "-b", "agent-a", str(tree), cut_from, cwd=repo)
+    tree = tree.resolve()
+    git_dir = git.git_dir(tree)
+    then = time.time() - 2 * 3600
+    for file_name in ("HEAD", "commondir", "gitdir", "logs/HEAD"):
+        os.utime(git_dir / file_name, (then, then))
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == (
+        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+    )
+    assert tree.exists()
+
+
+def test_a_detached_tree_at_the_tip_of_base_still_waits(repo: Path):
+    # The newest base is where new work starts, not finished work.
+    pool, slot_path = ready_slot(repo)
+    tree = review_tree(repo, slot_path, "main", hours=2)
+
+    result = result_for(pool.sweep(), tree)
+
+    assert result.reason == (
+        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+    )
+    assert tree.exists()
+
+
+def test_a_tree_on_a_closed_pr_branch_taken_again_after_the_close_stays(
+    repo: Path, gh: FakeGh
+):
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)  # taken a day ago
+    pushed(repo, "feat/x")
+    tree = review_tree(repo, path, "feat/x", hours=2)
+    gh.answer({"feat/x": [pr(1605, "CLOSED", tip(path), closed_at=hours_ago(72))]})
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert result.action == "kept"
+    assert tree.exists()
+
+
+def test_a_tree_off_the_branch_of_a_slot_whose_pr_closed_still_waits(
+    repo: Path, gh: FakeGh
+):
+    pool = Pool(repo, Config(size=0))
+    path = worked_slot(pool)
+    pushed(repo, "feat/x")
+    tree = review_tree(repo, path, unfinished_commit(repo))
+    gh.answer({"feat/x": [pr(1605, "CLOSED", tip(path), closed_at=hours_ago(2))]})
+    gh.commits({})
+
+    result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
+
+    assert result.reason == (
+        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+    )
+    assert tree.exists()

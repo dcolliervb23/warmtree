@@ -51,7 +51,7 @@ def test_sweep_removes_an_old_untouched_nested_tree_after_gc(repo: Path):
 
     assert (result.action, result.reason) == (
         "removed",
-        "nested in slot-1, untouched since created; its commit is on base",
+        "nested in slot-1, untouched since created",
     )
     assert not tree.exists()
 
