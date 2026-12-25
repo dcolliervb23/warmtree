@@ -137,7 +137,8 @@ def test_sweep_still_waits_on_a_tree_reviewing_unfinished_work(repo: Path):
     result = result_for(pool.sweep(), tree)
 
     assert result.reason == (
-        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+        "nested in slot-1, which stays taken; "
+        f"it goes after {DETACHED_IDLE_DAYS} idle days"
     )
     assert tree.exists()
 
@@ -373,7 +374,8 @@ def test_a_tree_off_the_branch_of_a_slot_whose_pr_closed_still_waits(
     result = result_for(pool.sweep(github=github.GitHub(repo)), tree)
 
     assert result.reason == (
-        f"nested in slot-1, but was used within the last {DETACHED_IDLE_DAYS} days"
+        "nested in slot-1, which stays taken; "
+        f"it goes after {DETACHED_IDLE_DAYS} idle days"
     )
     assert tree.exists()
 
@@ -476,7 +478,11 @@ def test_a_tree_at_an_old_base_commit_in_a_live_slot_still_waits(repo: Path):
 
     result = result_for(pool.sweep(), tree)
 
-    assert result.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days")
+    assert result.reason == (
+        "nested in slot-1, which stays taken; "
+        f"it goes after {DETACHED_IDLE_DAYS} idle days"
+    )
+    assert result.group == "in-flight"
     assert tree.exists()
 
 
@@ -520,5 +526,9 @@ def test_a_tree_in_a_merged_slot_with_uncommitted_work_still_waits(repo: Path):
 
     result = result_for(pool.sweep(), tree)
 
-    assert result.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days")
+    assert result.reason == (
+        "nested in slot-1, which stays taken; "
+        f"it goes after {DETACHED_IDLE_DAYS} idle days"
+    )
+    assert result.group == "in-flight"
     assert tree.exists()
