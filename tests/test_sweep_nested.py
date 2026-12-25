@@ -11,18 +11,35 @@ from warmtree.pool import DETACHED_IDLE_DAYS, Pool
 
 
 def nested(
-    repo: Path, slot_path: Path, name: str = "r", untouched: bool = True
+    repo: Path,
+    slot_path: Path,
+    name: str = "r",
+    untouched: bool = True,
+    ref: str = "main",
 ) -> Path:
-    """A review tool's worktree inside a slot, in a folder the repo ignores."""
+    """A review tool's worktree inside a slot, in a folder the repo ignores.
+
+    At main by default, which is finished work; pass unfinished_commit() as
+    ref to test the 14-day wait.
+    """
     exclude = repo / ".git" / "info" / "exclude"
     if ".loop/" not in exclude.read_text():
         with exclude.open("a") as file:
             file.write(".loop/\n")
     path = slot_path / ".loop" / "reviews" / name
-    run_git("worktree", "add", "-q", "--detach", str(path), "main", cwd=repo)
+    run_git("worktree", "add", "-q", "--detach", str(path), ref, cwd=repo)
     if untouched:
         idle(path)
     return path.resolve()
+
+
+def unfinished_commit(repo: Path, branch: str = "under-review") -> str:
+    """A commit on a branch that is not merged: work still in review."""
+    run_git("checkout", "-q", "-b", branch, "main", cwd=repo)
+    run_git("commit", "-q", "--allow-empty", "-m", "in review", cwd=repo)
+    sha = run_git("rev-parse", "HEAD", cwd=repo)
+    run_git("checkout", "-q", "main", cwd=repo)
+    return sha
 
 
 def result_for(results, path: Path):
@@ -105,7 +122,7 @@ def test_sweep_keeps_a_nested_tree_holding_an_env_file(repo: Path):
 
 def test_sweep_keeps_a_recent_nested_tree_as_in_flight(repo: Path):
     pool, slot_path = ready_slot(repo)
-    tree = nested(repo, slot_path, untouched=False)
+    tree = nested(repo, slot_path, untouched=False, ref=unfinished_commit(repo))
 
     result = result_for(pool.sweep(), tree)
 
@@ -117,7 +134,7 @@ def test_sweep_keeps_a_recent_nested_tree_as_in_flight(repo: Path):
 def test_sweep_does_not_release_a_merged_slot_holding_a_tree_that_stays(repo: Path):
     pool = Pool(repo, Config(size=0))
     slot_path = committed_slot(pool, repo, "feat", merged=True)
-    tree = nested(repo, slot_path, untouched=False)
+    tree = nested(repo, slot_path, untouched=False, ref=unfinished_commit(repo))
 
     [slot_result] = [r for r in pool.sweep() if r.name == "slot-1"]
 

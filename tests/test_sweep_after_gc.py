@@ -11,7 +11,12 @@ import time
 from pathlib import Path
 
 from tests.conftest import git as run_git
-from tests.test_sweep_nested import nested, ready_slot, result_for
+from tests.test_sweep_nested import (
+    nested,
+    ready_slot,
+    result_for,
+    unfinished_commit,
+)
 from warmtree import git
 from warmtree.config import Config
 from warmtree.pool import DETACHED_IDLE_DAYS, Pool
@@ -53,7 +58,7 @@ def test_sweep_removes_an_old_untouched_nested_tree_after_gc(repo: Path):
 
 def test_sweep_keeps_a_recent_nested_tree_after_gc_as_in_flight(repo: Path):
     pool, slot_path = ready_slot(repo)
-    tree = nested(repo, slot_path, untouched=False)
+    tree = nested(repo, slot_path, untouched=False, ref=unfinished_commit(repo))
     gc_expires_reflogs(repo)
 
     result = result_for(pool.sweep(), tree)

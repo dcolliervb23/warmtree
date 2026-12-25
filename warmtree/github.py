@@ -23,6 +23,7 @@ AUTH_REQUIRED = 4  # gh's exit code when it has no login
 
 NOT_INSTALLED = "gh is not installed"
 NOT_LOGGED_IN = "gh is not logged in"
+UNREADABLE = "gh answered with something warmtree cannot read"
 # For the reasons a person can fix, what turns the lookup on. Shown only
 # when a remote is on GitHub: gh asks for a login before it reads the remote.
 HOW_TO_ENABLE = {
@@ -51,28 +52,92 @@ class GitHub:
 
     def pull_requests(self, branch: str) -> list[PullRequest] | None:
         """Every PR whose head is `branch`, or None if GitHub cannot say."""
+        stdout = self._ask(
+            [
+                "pr",
+                "list",
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                str(PR_LIMIT),
+                "--json",
+                "number,state,headRefOid,isCrossRepository,closedAt",
+            ]
+        )
+        if stdout is None:
+            return None
+        try:
+            return [
+                PullRequest(
+                    number=int(item["number"]),
+                    state=str(item["state"]),
+                    head=str(item["headRefOid"]),
+                    from_fork=bool(item["isCrossRepository"]),
+                    closed_at=item.get("closedAt") or None,
+                )
+                for item in json.loads(stdout)
+            ]
+        except (ValueError, KeyError, TypeError):
+            self.skipped = UNREADABLE
+            return None
+
+    def pull_requests_with_commit(self, sha: str) -> list[PullRequest] | None:
+        """The PRs whose commits include `sha`, or None if GitHub cannot say.
+
+        An empty list means GitHub has never seen the commit, or no PR holds
+        it. GitHub leaves out a PR closed without merging when the commit is
+        not on the default branch, so an empty list never proves a commit
+        unfinished, and a non-empty one never proves it finished alone:
+        the caller still needs every PR to be closed.
+        """
+        if _SHA.fullmatch(sha) is None:
+            return None
+        stdout = self._ask(
+            ["api", f"repos/{{owner}}/{{repo}}/commits/{sha}/pulls"],
+            unknown_commit_ok=True,
+        )
+        if stdout is None:
+            return None
+        if stdout == "":
+            return []
+        try:
+            return [
+                PullRequest(
+                    number=int(item["number"]),
+                    state=(
+                        "OPEN"
+                        if item["state"] == "open"
+                        else "MERGED"
+                        if item.get("merged_at")
+                        else "CLOSED"
+                    ),
+                    head=str(item["head"]["sha"]),
+                    from_fork=False,  # a PR's head stays on the base repo
+                    closed_at=item.get("closed_at") or None,
+                )
+                for item in json.loads(stdout)
+            ]
+        except (ValueError, KeyError, TypeError):
+            self.skipped = UNREADABLE
+            return None
+
+    def _ask(self, args: list[str], unknown_commit_ok: bool = False) -> str | None:
+        """gh's answer to `gh <args>`, or None after recording why not.
+
+        With unknown_commit_ok, GitHub's "no commit found" answer comes back
+        as an empty string: that is news about the commit, not a failure.
+        """
         if self.skipped is not None:
             return None
         command = shutil.which(GH)
         if command is None:
             self.skipped = NOT_INSTALLED
             return None
-        args = [
-            command,
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--limit",
-            str(PR_LIMIT),
-            "--json",
-            "number,state,headRefOid,isCrossRepository,closedAt",
-        ]
         try:
             result = subprocess.run(
-                args,
+                [command, *args],
                 cwd=self.repo,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -92,26 +157,17 @@ class GitHub:
             self.skipped = NOT_LOGGED_IN
             return None
         if result.returncode != 0:
+            if unknown_commit_ok and "No commit found for SHA" in result.stderr:
+                return ""
             lines = result.stderr.strip().splitlines() or [
                 f"exit code {result.returncode}"
             ]
             self.skipped = f"gh failed: {lines[0]}"
             return None
-        try:
-            return [
-                PullRequest(
-                    number=int(item["number"]),
-                    state=str(item["state"]),
-                    head=str(item["headRefOid"]),
-                    from_fork=bool(item["isCrossRepository"]),
-                    closed_at=item.get("closedAt") or None,
-                )
-                for item in json.loads(result.stdout)
-            ]
-        except (ValueError, KeyError, TypeError):
-            self.skipped = "gh answered with something warmtree cannot read"
-            return None
+        return result.stdout
 
+
+_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 
 # The host of a remote URL: scheme://[user@]host[:port]/... or [user@]host:path
 _URL_HOST = re.compile(r"^[a-z][a-z0-9+.-]*://(?:[^@/]*@)?([^/:]+)", re.IGNORECASE)

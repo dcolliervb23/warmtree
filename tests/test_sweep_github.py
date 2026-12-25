@@ -34,6 +34,14 @@ if "raw" in data:
     print(data["raw"])
     sys.exit(0)
 args = sys.argv[1:]
+if args[0] == "api":
+    sha = args[1].split("/")[-2]
+    found = data.get("commits", {}).get(sha)
+    if found is None:
+        print(f"gh: No commit found for SHA: {sha} (HTTP 422)", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(found))
+    sys.exit(0)
 print(json.dumps(data["prs"].get(args[args.index("--head") + 1], [])))
 """
 
@@ -43,16 +51,30 @@ class FakeGh:
         self.data = folder / "data.json"
         self.log = folder / "log.jsonl"
         self.log.write_text("")
-        self.answer({})
+        self.state: dict = {"prs": {}}
+        self._write()
+
+    def _write(self) -> None:
+        self.data.write_text(json.dumps(self.state))
 
     def answer(self, prs: dict) -> None:
-        self.data.write_text(json.dumps({"prs": prs}))
+        """What `gh pr list --head <branch>` returns, by branch."""
+        self.state["prs"] = prs
+        self._write()
+
+    def commits(self, prs: dict) -> None:
+        """What GitHub's PRs-for-a-commit API returns, by commit; a commit
+        left out is one GitHub has never seen."""
+        self.state["commits"] = prs
+        self._write()
 
     def fail(self, message: str, code: int = 1) -> None:
-        self.data.write_text(json.dumps({"fail": message, "code": code}))
+        self.state = {"fail": message, "code": code}
+        self._write()
 
     def raw(self, text: str) -> None:
-        self.data.write_text(json.dumps({"raw": text}))
+        self.state = {"raw": text}
+        self._write()
 
     def calls(self) -> list[list[str]]:
         return [json.loads(line) for line in self.log.read_text().splitlines()]

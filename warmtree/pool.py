@@ -23,7 +23,7 @@ from pathlib import Path, PurePosixPath
 from warmtree import git, warm
 from warmtree.config import Config, pool_dir
 from warmtree.config import interval_seconds as config_interval
-from warmtree.github import GitHub
+from warmtree.github import GitHub, PullRequest
 from warmtree.lock import FileLock
 
 STATE_FILE = "state.json"
@@ -45,6 +45,15 @@ BASE_REASON = "is the base branch"
 
 # sweep --detached leaves a worktree alone if HEAD moved this recently.
 DETACHED_IDLE_DAYS = 14
+
+# A nested tree whose commit is finished work goes once it is this old: long
+# enough for a review tool still running in it to be done with it.
+FINISHED_IDLE_SECONDS = 3600
+FINISHED_TOO_NEW = "was made within the last hour"
+RECENTLY_USED = f"was used within the last {DETACHED_IDLE_DAYS} days"
+# Why a detached tree in a slot that stays taken waits, though it could
+# be finished work: the slot's owner may still want it.
+IDLE_WAIT = f"it goes after {DETACHED_IDLE_DAYS} idle days"
 
 # Ignored folders sweep --detached may delete: installed dependencies,
 # caches and build output, all rebuilt by an install or a build. Any other
@@ -103,14 +112,15 @@ def _nested_repo(path: Path, folders: list[str]) -> str | None:
 
 
 def _detached_blocker(
-    repo: Path, path: Path, check_stranded: bool = True
+    repo: Path, path: Path, check_stranded: bool = True, check_idle: bool = True
 ) -> str | None:
     """Why a merged, detached worktree must not be removed, or None.
 
     Each check guards something removal would destroy beyond the commit
     itself, which base already holds. check_stranded=False skips the
     stranded-commit check, for callers whose tree's intact HEAD history
-    already proves nothing was committed in it.
+    already proves nothing was committed in it. check_idle=False skips the
+    14-day wait, for callers that weigh it themselves.
     """
     if git.is_dirty(path):
         return "has uncommitted changes"
@@ -133,14 +143,25 @@ def _detached_blocker(
         if len(precious) > 3:
             named += f" and {len(precious) - 3} more"
         return f"holds ignored files sweep cannot rebuild: {named}"
-    idle_seconds = datetime.now(UTC).timestamp() - git.head_moved_at(path)
-    if idle_seconds < DETACHED_IDLE_DAYS * 86400:
-        return f"was used within the last {DETACHED_IDLE_DAYS} days"
+    if check_idle and _idle_seconds(path) < DETACHED_IDLE_DAYS * 86400:
+        return RECENTLY_USED
     return None
 
 
-def _nested_blocker(repo: Path, path: Path) -> str | None:
-    """Why a worktree nested in a slot must not be removed, or None.
+def _idle_seconds(path: Path) -> float:
+    return datetime.now(UTC).timestamp() - git.head_moved_at(path)
+
+
+def _nested_verdict(
+    repo: Path,
+    path: Path,
+    finished_here: Callable[[str], str | None],
+    finished_on_github: Callable[[str], str | None],
+) -> tuple[str | None, str | None]:
+    """Whether a worktree nested in a slot may go: (blocker, finished).
+
+    blocker says why the tree stays, or is None. finished, when the tree
+    goes, says why its commit is finished work.
 
     Nested trees need not be merged: a review tool makes them to read a
     commit, not to write one. So the bar is that nothing at all happened in
@@ -148,16 +169,43 @@ def _nested_blocker(repo: Path, path: Path) -> str | None:
     The commit it was made at may be held by no ref (a review of a branch
     since squashed and deleted); that commit is someone else's, not work
     made here, so it does not keep the tree.
+
+    Once a detached tree's commit is finished work (on base behind its tip,
+    on the slot's own finished branch, or in a PR GitHub calls merged or
+    closed, whose head GitHub keeps), removing the tree loses nothing: the
+    14-day wait and the held-by-a-ref check are both answered, and the tree
+    goes once it is an hour old. GitHub is asked only about a tree git alone would keep.
     """
     if not git.untouched_since_created(path):
-        return "may hold work made inside it"
-    # A HEAD history that starts at creation, with HEAD still at the
-    # commit the tree was made at, proves no commit was made here. Once gc has
-    # expired it, the HEAD file only shows HEAD never moved after the tree
-    # was made, which a commit straight after creation (or a copy that
-    # reset file times) also looks like; then the commit must be held by a
-    # surviving ref too.
-    return _detached_blocker(repo, path, check_stranded=not git.creation_logged(path))
+        return "may hold work made inside it", None
+    hard = _detached_blocker(repo, path, check_stranded=False, check_idle=False)
+    if hard is not None:
+        return hard, None
+    # Only a detached tree checks out someone else's commit to read it. A
+    # tree on a branch of its own is a workspace, even before its first edit.
+    detached = git.head_branch(path) is None
+    commit = git.rev_parse(path, "HEAD")
+    finished = finished_here(commit) if detached else None
+    if finished is None:
+        # A HEAD history that starts at creation, with HEAD still at the
+        # commit the tree was made at, proves no commit was made here. Once
+        # gc has expired it, the HEAD file only shows HEAD never moved
+        # after the tree was made, which a commit straight after creation
+        # (or a copy that reset file times) also looks like; then the
+        # commit must be held by a surviving ref too.
+        waiting = None
+        if not git.creation_logged(path) and git.has_stranded_commits(repo, path):
+            waiting = "has commits no branch or tag holds"
+        elif _idle_seconds(path) < DETACHED_IDLE_DAYS * 86400:
+            waiting = RECENTLY_USED
+        if waiting is None:
+            return None, None
+        finished = finished_on_github(commit) if detached else None
+        if finished is None:
+            return waiting, None
+    if _idle_seconds(path) < FINISHED_IDLE_SECONDS:
+        return FINISHED_TOO_NEW, None
+    return None, finished
 
 
 class PoolError(Exception):
@@ -263,7 +311,13 @@ class Swept:
         if self.reason.startswith("nested in ") or ", but nested worktree " in (
             self.reason
         ):
-            if self.reason.endswith(f"within the last {DETACHED_IDLE_DAYS} days"):
+            if self.reason.endswith(
+                (
+                    f"within the last {DETACHED_IDLE_DAYS} days",
+                    FINISHED_TOO_NEW,
+                    IDLE_WAIT,
+                )
+            ):
                 return "in-flight"
             return "needs-you"
         if self.reason.startswith("PR #") and (
@@ -698,8 +752,10 @@ class Pool:
 
         With a GitHub client, a taken slot git cannot judge is also freed
         when its branch's newest PR was closed or merged on GitHub and the
-        branch holds nothing that PR did not. The branch is always kept:
-        GitHub never decides that anything is deleted.
+        branch holds nothing that PR did not. The branch is always kept.
+        GitHub's answer may also remove an untouched review tree whose commit
+        sits in a finished PR; it never decides that a branch, or a commit
+        only this clone has, is deleted.
         """
         if fetch:
             git.fetch(self.repo_root)
@@ -748,32 +804,44 @@ class Pool:
                 if path != home and path.is_relative_to(home)
             ]
             claimed.update(trees)
-            found, stays = self._sweep_nested(slot, trees, dry_run)
-            results.extend(found)
-            if inner:
-                stays = f"holds {', '.join(inner)}"
-            if slot.state != "taken" or slot.branch is None:
-                continue
             # Agents often take a slot under a placeholder and start the real
             # branch once they know what the work is. The recorded name then
             # never merges, so judge the branch the slot has checked out --
             # but only once the recorded branch is gone, and only if work
             # was committed on the new one. Otherwise a different checkout
             # means someone moved on to new work here.
-            branch = slot.branch
+            branch: str | None = None
             taken_as = None
-            head = self._renamed_to(slot)
-            if head is not None:
-                branch, taken_as = head, slot.branch
-
+            if slot.state == "taken" and slot.branch is not None:
+                branch = slot.branch
+                head = self._renamed_to(slot)
+                if head is not None:
+                    branch, taken_as = head, slot.branch
+            verdicts = _SlotVerdicts(
+                self,
+                slot,
+                branch if branch != base_branch else None,
+                base_ref,
+                landed,
+                github,
+                fetch,
+            )
+            found, stays = self._sweep_nested(
+                slot, trees, dry_run, base_ref, verdicts, github
+            )
+            results.extend(found)
+            if inner:
+                stays = f"holds {', '.join(inner)}"
+            if branch is None:
+                continue
             if branch == base_branch:
                 results.append(Swept(slot.name, branch, "kept", BASE_REASON, taken_as))
                 continue
-            why = landed(branch)
+            why = verdicts.landed()
             if why is None and github is not None:
-                done = self._done_on_github(github, branch)
+                done = verdicts.on_github()
                 if done is not None:
-                    why, closed_at = done
+                    why, closed_at = done[0], done[1].closed_at
                     try:
                         blocker = self._github_blocker(
                             slot, branch, base_ref, closed_at
@@ -903,13 +971,53 @@ class Pool:
         return results
 
     def _sweep_nested(
-        self, slot: Slot, trees: list[Path], dry_run: bool
+        self,
+        slot: Slot,
+        trees: list[Path],
+        dry_run: bool,
+        base_ref: str,
+        verdicts: "_SlotVerdicts",
+        github: GitHub | None,
     ) -> tuple[list["Swept"], str | None]:
         """Remove the worktrees nested in a slot that nothing happened in.
 
         Returns the decisions and, when any tree stays, why the slot must
         stay with it. A tree that is gone or not ours is left to doctor.
         """
+
+        # Where new work starts is not finished work: the newest base, here
+        # or upstream, and the commit the slot was parked on.
+        starts = {git.rev_parse(self.repo_root, base_ref), slot.parked}
+        if git.ref_exists(self.repo_root, self.base()):
+            starts.add(git.rev_parse(self.repo_root, self.base()))
+
+        def finished_here(commit: str) -> str | None:
+            if commit in starts or not verdicts.settled():
+                return None
+            if git.is_ancestor(self.repo_root, commit, base_ref):
+                return "its commit is on base"
+            branch = verdicts.branch
+            if branch is None or not git.is_ancestor(self.repo_root, commit, branch):
+                return None
+            why = verdicts.landed()
+            if why == "merged":
+                return f"its commit is on {branch}, which is merged"
+            if why is not None:
+                return f"its commit is on {branch}, which is squash-merged"
+            return None
+
+        def finished_on_github(commit: str) -> str | None:
+            if github is None or commit in starts or not verdicts.settled():
+                return None
+            prs = github.pull_requests_with_commit(commit)
+            if not prs or any(pr.state == "OPEN" for pr in prs):
+                return None
+            newest = max(prs, key=lambda pr: pr.number)
+            return (
+                f"its commit is in PR #{newest.number}, "
+                f"{_closed_as(newest.state)} on GitHub"
+            )
+
         results: list[Swept] = []
         stays: str | None = None
         for path in trees:
@@ -917,12 +1025,22 @@ class Pool:
                 continue
             label = str(path)
             branch = git.head_branch(path)
+            finished = None
             try:
-                blocker = _nested_blocker(self.repo_root, path)
+                blocker, finished = _nested_verdict(
+                    self.repo_root, path, finished_here, finished_on_github
+                )
             except git.GitError as exc:
                 blocker = f"could not be inspected: {exc}"
             if blocker is not None:
                 reason = f"nested in {slot.name}, but {blocker}"
+                if (
+                    blocker == RECENTLY_USED
+                    and branch is None
+                    and not verdicts.settled()
+                ):
+                    # Not its age: the slot is still taken.
+                    reason = f"nested in {slot.name}, which stays taken; {IDLE_WAIT}"
                 results.append(Swept(label, branch, "kept", reason))
                 stays = stays or f"nested worktree {path} {blocker}"
                 continue
@@ -934,18 +1052,22 @@ class Pool:
                     stays = stays or f"nested worktree {path} could not be removed"
                     continue
             reason = f"nested in {slot.name}, untouched since created"
+            if finished is not None:
+                reason += f"; {finished}"
             results.append(Swept(label, branch, "removed", reason))
         return results, stays
 
     def _done_on_github(
-        self, github: GitHub, branch: str
-    ) -> tuple[str, str | None] | None:
-        """Why GitHub says `branch` is done, and when its PR closed; or None.
+        self, github: GitHub, branch: str, fetch: bool = False
+    ) -> tuple[str, PullRequest] | None:
+        """Why GitHub says `branch` is done, and the PR that says so; or None.
 
         Done means the newest PR for the branch from this repository (not a
         fork that happens to use the same name) is closed or merged, no PR
         for it is open, and the local branch holds no commit that PR head
-        lacks: whatever was here is on GitHub under the PR.
+        lacks: whatever was here is on GitHub under the PR. With fetch, a
+        PR head this clone never received is fetched first, so that last
+        check can be made at all.
         """
         prs = github.pull_requests(branch)
         if not prs:
@@ -954,6 +1076,11 @@ class Pool:
         if not ours or any(pr.state == "OPEN" for pr in ours):
             return None
         newest = max(ours, key=lambda pr: pr.number)
+        if fetch and not git.has_commit(self.repo_root, newest.head):
+            try:
+                git.fetch_pull_head(self.repo_root, newest.number)
+            except git.GitError:
+                return None  # not proven: the slot stays, sweep goes on
         if not git.is_ancestor(self.repo_root, branch, newest.head):
             return None  # commits made here after the PR, or a head we lack
         if newest.state == "MERGED":
@@ -962,7 +1089,7 @@ class Pool:
             why = f"PR #{newest.number} closed without merging; branch kept"
         else:
             return None
-        return why, newest.closed_at
+        return why, newest
 
     def _github_blocker(
         self, slot: Slot, branch: str, base_ref: str, closed_at: str | None
@@ -979,12 +1106,9 @@ class Pool:
             return None  # release's own refusal names this, and sweep goes on
         if path.resolve() != (self.dir / slot.name).resolve():
             return "it is an adopted worktree; release it yourself if it is done"
-        closed = _parse_time(closed_at)
-        if closed is None:
-            return "GitHub did not say when the PR closed"
-        taken = _parse_time(slot.lease_since)
-        if git.head_moved_at(path) > closed or (taken is not None and taken > closed):
-            return "the slot was taken or used after the PR closed"
+        used = self._used_after_close(slot, closed_at)
+        if used is not None:
+            return used
         # Release checks out base and cleans untracked files. Base already
         # carries a landed branch's ignore rules; a closed one's it may not,
         # so a folder only the branch ignores would be deleted.
@@ -1011,6 +1135,17 @@ class Pool:
             if len(precious) > 3:
                 named += f" and {len(precious) - 3} more"
             return f"holds ignored files sweep cannot rebuild: {named}"
+        return None
+
+    def _used_after_close(self, slot: Slot, closed_at: str | None) -> str | None:
+        """Why a slot looks in use since its PR closed, or None."""
+        closed = _parse_time(closed_at)
+        if closed is None:
+            return "GitHub did not say when the PR closed"
+        taken = _parse_time(slot.lease_since)
+        moved = git.head_moved_at(Path(slot.path))
+        if moved > closed or (taken is not None and taken > closed):
+            return "the slot was taken or used after the PR closed"
         return None
 
     def _renamed_to(self, slot: Slot) -> str | None:
@@ -1635,6 +1770,91 @@ def _scratch_name(repo_root: Path) -> str:
         if not git.branch_exists(repo_root, candidate):
             return candidate
     raise PoolError("could not find a free scratch branch name")
+
+
+def _closed_as(state: str) -> str:
+    return "merged" if state == "MERGED" else "closed"
+
+
+class _SlotVerdicts:
+    """Whether one slot's branch is done, asked at most once each way.
+
+    Sweep needs the answer for the slot and again for each tree nested in
+    it; git's squash check and GitHub's lookup are each paid for once.
+    """
+
+    def __init__(
+        self,
+        pool: "Pool",
+        slot: Slot,
+        branch: str | None,
+        base_ref: str,
+        landed: Callable[[str], str | None],
+        github: GitHub | None,
+        fetch: bool,
+    ) -> None:
+        self.pool = pool
+        self.slot = slot
+        self.branch = branch  # None for a ready slot or one on base
+        self._base_ref = base_ref
+        self._landed = landed
+        self._github = github
+        self._fetch = fetch
+        self._asked_git = False
+        self._git_answer: str | None = None
+        self._asked_github = False
+        self._github_answer: tuple[str, PullRequest] | None = None
+        self._settled: bool | None = None
+
+    def settled(self) -> bool:
+        """Whether nobody is working in the slot: it waits in the pool, or
+        this sweep would release it. Only then may the trees inside it go
+        early; a live slot's trees may be its workspace, so they wait."""
+        if self._settled is None:
+            try:
+                self._settled = self._judge_settled()
+            except (git.GitError, OSError):
+                self._settled = False
+        return self._settled
+
+    def _judge_settled(self) -> bool:
+        if self.slot.state in REFRESHABLE:
+            return True
+        if self.slot.state != "taken" or self.branch is None:
+            return False
+        if self.landed() is None:
+            done = self.on_github()
+            if done is None:
+                return False
+            blocker = self.pool._github_blocker(
+                self.slot, self.branch, self._base_ref, done[1].closed_at
+            )
+            if blocker is not None:
+                return False
+        # Release's own refusal covers a dirty slot and one a live session
+        # holds.
+        refusal = self.pool._release_refusal(replace(self.slot, branch=self.branch))
+        return refusal is None
+
+    def landed(self) -> str | None:
+        """Why git says the branch landed, or None."""
+        if self.branch is None:
+            return None
+        if not self._asked_git:
+            self._git_answer = self._landed(self.branch)
+            self._asked_git = True
+        return self._git_answer
+
+    def on_github(self) -> tuple[str, PullRequest] | None:
+        """Why GitHub says the branch is done, and the PR; or None."""
+        if self.branch is None or self._github is None:
+            return None
+        if not self._asked_github:
+            self._github_answer = self.pool._done_on_github(
+                self._github, self.branch, self._fetch
+            )
+            self._asked_github = True
+        return self._github_answer
 
 
 def _parse_time(value: str | None) -> float | None:
