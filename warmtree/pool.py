@@ -50,6 +50,10 @@ DETACHED_IDLE_DAYS = 14
 # enough for a review tool still running in it to be done with it.
 FINISHED_IDLE_SECONDS = 3600
 FINISHED_TOO_NEW = "was made within the last hour"
+RECENTLY_USED = f"was used within the last {DETACHED_IDLE_DAYS} days"
+# Why a detached tree in a slot that stays taken waits, though it could
+# be finished work: the slot's owner may still want it.
+IDLE_WAIT = f"it goes after {DETACHED_IDLE_DAYS} idle days"
 
 # Ignored folders sweep --detached may delete: installed dependencies,
 # caches and build output, all rebuilt by an install or a build. Any other
@@ -140,7 +144,7 @@ def _detached_blocker(
             named += f" and {len(precious) - 3} more"
         return f"holds ignored files sweep cannot rebuild: {named}"
     if check_idle and _idle_seconds(path) < DETACHED_IDLE_DAYS * 86400:
-        return f"was used within the last {DETACHED_IDLE_DAYS} days"
+        return RECENTLY_USED
     return None
 
 
@@ -193,7 +197,7 @@ def _nested_verdict(
         if not git.creation_logged(path) and git.has_stranded_commits(repo, path):
             waiting = "has commits no branch or tag holds"
         elif _idle_seconds(path) < DETACHED_IDLE_DAYS * 86400:
-            waiting = f"was used within the last {DETACHED_IDLE_DAYS} days"
+            waiting = RECENTLY_USED
         if waiting is None:
             return None, None
         finished = finished_on_github(commit) if detached else None
@@ -308,7 +312,11 @@ class Swept:
             self.reason
         ):
             if self.reason.endswith(
-                (f"within the last {DETACHED_IDLE_DAYS} days", FINISHED_TOO_NEW)
+                (
+                    f"within the last {DETACHED_IDLE_DAYS} days",
+                    FINISHED_TOO_NEW,
+                    IDLE_WAIT,
+                )
             ):
                 return "in-flight"
             return "needs-you"
@@ -1026,6 +1034,13 @@ class Pool:
                 blocker = f"could not be inspected: {exc}"
             if blocker is not None:
                 reason = f"nested in {slot.name}, but {blocker}"
+                if (
+                    blocker == RECENTLY_USED
+                    and branch is None
+                    and not verdicts.settled()
+                ):
+                    # Not its age: the slot is still taken.
+                    reason = f"nested in {slot.name}, which stays taken; {IDLE_WAIT}"
                 results.append(Swept(label, branch, "kept", reason))
                 stays = stays or f"nested worktree {path} {blocker}"
                 continue
